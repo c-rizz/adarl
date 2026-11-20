@@ -66,7 +66,7 @@ class StandaloneRealAdapter(BaseAdapter):
 
         self._wall_clock = AlteredClock(realtime_factor=walltime_factor)
 
-
+    @override
     def run(self, duration_sec : float):
         self._wall_clock.sleep(duration_sec)
 

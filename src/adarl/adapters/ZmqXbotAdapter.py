@@ -68,7 +68,8 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
                         max_frame_age_sec : float = 0.25,
                         simpleposes_url : str | None = None,
                         simpleposes_link_names : dict[str, str] | None = None,
-                        max_pose_age_sec : float = 0.25):
+                        max_pose_age_sec : float = 0.25,
+                        max_state_age_sec : float = 0.1):
         """
         Parameters
         ----------
@@ -88,6 +89,8 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
             they are published with.
         max_pose_age_sec : float
             getLinksPose() raises if the latest link poses arrived longer ago than this.
+        max_state_age_sec : float
+            get_state() raises if the latest state is older than this.
         """
         super().__init__(stepLength_sec, walltime_factor=walltime_factor)
         self._is_floating_base = is_floating_base
@@ -98,6 +101,7 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         self._robot_urdf = robot_urdf
         self._sense_always = True
         self._sense_needed = True
+        self._max_state_age_sec = max_state_age_sec
         # self._joint_cmd_fallback_by_jid = {}
         # self._fallback_cmd_stiffness = fallback_cmd_stiffness
         # self._fallback_cmd_damping = fallback_cmd_damping
@@ -482,7 +486,7 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         if self._sense_needed or self._sense_always:
             self._xbot_zmq_client.sense(blocking=False)
             state_age_estimate = self._xbot_zmq_client.get_state_age_estimate()
-            if state_age_estimate > 0.1:
+            if state_age_estimate > self._max_state_age_sec:
                 raise RuntimeError(f"Havent received robot state for {state_age_estimate} seconds. Stopping")
             self._sense_needed = False
 
@@ -719,3 +723,7 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
     def set_reference_filter(self, reference_filter_cutoff_frequency : th.Tensor):
         self._xbot_zmq_client.set_filter_frequency_hz(reference_filter_cutoff_frequency.item(),
                                                       enabled=reference_filter_cutoff_frequency.item()>0.0 and self._enable_filters)
+
+    # @override 
+    # def run(self, duration_sec :float):
+    #     self._xbot_zmq_client.sleep_server_time(duration_sec)
