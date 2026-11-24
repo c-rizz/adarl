@@ -476,7 +476,7 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
     def run(self, duration_sec: float):
         # ggLog.info(f"XbotAdapter.run()")
         self._apply_controls()
-        super().run(duration_sec)
+        self._xbot_zmq_client.sleep_server_time(duration_sec)
 
     @override
     def initialize_for_step(self):
@@ -723,7 +723,3 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
     def set_reference_filter(self, reference_filter_cutoff_frequency : th.Tensor):
         self._xbot_zmq_client.set_filter_frequency_hz(reference_filter_cutoff_frequency.item(),
                                                       enabled=reference_filter_cutoff_frequency.item()>0.0 and self._enable_filters)
-
-    # @override 
-    # def run(self, duration_sec :float):
-    #     self._xbot_zmq_client.sleep_server_time(duration_sec)

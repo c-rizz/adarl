@@ -186,6 +186,14 @@ class Robot():
             robot = self.get_robot_geom_names()
             world = self.get_world_geom_names()
             geom_pairs = [(g1,g2) for g1 in robot for g2 in robot] + [(g1,g2) for g1 in robot for g2 in world]
+        # The robot's geoms on the same rigid body (same parent joint) cannot move relative to each other, and
+        # simulators never collide them (MuJoCo skips the geoms of a body, as pinocchio's addAllCollisionPairs
+        # does): a pair of them touching would make every pose look colliding. Other geoms (the world's and the
+        # added collision objects) hang from the universe joint too, but can be moved, so they are kept.
+        robot_geoms = set(self.get_robot_geom_names())
+        geom_parent_joint = {g.name : g.parentJoint for g in self._collision_geom_model.geometryObjects}
+        geom_pairs = [(g1,g2) for g1,g2 in geom_pairs
+                      if not (g1 in robot_geoms and g2 in robot_geoms and geom_parent_joint[g1] == geom_parent_joint[g2])]
         self._current_collision_geom_pairs = set(geom_pairs)
         collision_matrix = np.zeros(shape=(geoms_num, geoms_num), dtype=bool)
         for pair in self._current_collision_geom_pairs:
