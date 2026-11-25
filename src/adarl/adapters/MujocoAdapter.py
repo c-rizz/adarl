@@ -356,6 +356,9 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
             assert self._batch is not None
             self._batch.get_data(0, self._viewer_mj_data)
             self._viewer = mujoco.viewer.launch_passive(self._mj_model, self._viewer_mj_data)
+            # The viewer has its own scene: give it the same shadow setting as the camera images
+            with self._viewer.lock():
+                self._viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = self._render_shadows
             self._last_gui_update_wtime = 0.0
         except Exception as e:
             ggLog.warn(f"MujocoAdapter: could not open interactive gui ({type(e).__name__}: {e}); disabling show_gui.")
