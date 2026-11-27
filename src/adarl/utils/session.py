@@ -626,17 +626,27 @@ def launchRun(runFunction,
                 raise e
     saved_pkgs_folder = folderName+"/pkgs"
     os.makedirs(saved_pkgs_folder, exist_ok=True)
+    ignore_build_files = shutil.ignore_patterns("__pycache__","*.pyc","*.pyo","*.dist-info","*.egg-info")
     for pkg in pkgs_to_save:
         pkg_path = pkgutil_get_path(pkg,"")
         if pkg_path is None:
             raise RuntimeError(f"Failed to get path for package {pkg}")
-        shutil.copytree(pkg_path, saved_pkgs_folder+"/"+pkg,
-                        ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.pyo","*.dist-info","*.egg-info"))
+        def ignore(directory, names, pkg = pkg, pkg_root = os.path.normpath(pkg_path)):
+            ignored = set(ignore_build_files(directory, names))
+            # adarl_envs/descriptions holds the robot descriptions fetched by pydescriptions (hundreds of MB of
+            # meshes), which can be fetched again. Leave it out, as the saved packages are also copied into every
+            # model checkpoint.
+            if pkg == "adarl_envs" and os.path.normpath(directory) == pkg_root and "descriptions" in names:
+                ignored.add("descriptions")
+            return ignored
+        shutil.copytree(pkg_path, saved_pkgs_folder+"/"+pkg, ignore=ignore)
     # The copied packages only cover pkgs_to_save, everything else (torch, mujoco, jax, ...) is pinned
     # down only by the environment, so record it next to them
     save_pip_freeze(folderName+"/pip_freeze.txt")
     
     args["launch_id"] = launch_id #Unique for each launch, even between different seeds, this way they can be grouped together
+    # For run functions that start the session themselves (start_adarl=False), to pass it as reference_data_folder
+    args["saved_pkgs_folder"] = saved_pkgs_folder
     
 
     num_processes = maxProcs

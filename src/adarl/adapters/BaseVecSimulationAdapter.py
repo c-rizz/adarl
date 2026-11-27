@@ -272,6 +272,21 @@ class BaseVecSimulationAdapter(BaseVecAdapter):
         if they do not support it; see the implementations for the details."""
         raise NotImplementedError()
 
+    def get_camera_view_poses(self, camera_name : str, link_names : Sequence[tuple[str,str]] = (),
+                              apply_camera_timing : bool = True) -> tuple[th.Tensor, th.Tensor]:
+        """World poses of a camera and of some links, in the state the camera's images show: with
+        apply_camera_timing, for a camera with a timing (set_camera_timing), the state its newest arrived frame
+        was captured in, the current one otherwise. So that what is in an image can be told from where things
+        were when it was taken.
+
+        Returns
+        -------
+        tuple[th.Tensor, th.Tensor]
+            The camera's optical frame (x right, y down, z forward, the OpenCV convention), shape (vec, 7), and the
+            links' frames, shape (vec, len(link_names), 7), as position and xyzw quaternion. A camera offset set
+            with alter_visuals is included."""
+        raise NotImplementedError(f"{type(self).__name__} does not support get_camera_view_poses")
+
     def reset_camera_frames(self, vec_mask : th.Tensor | None = None):
         """Drop the frames that the cameras with a timing (set_camera_timing) have captured so far, in the envs of
         vec_mask (all if None), so that the first images of an episode show its start. Meant to be called when

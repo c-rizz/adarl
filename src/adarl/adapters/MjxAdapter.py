@@ -2877,6 +2877,42 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return Renderings(rgb=rgb_imgs, depth=depth_imgs, times=times)
 
     @override
+    def get_camera_view_poses(self, camera_name : str, link_names : Sequence[tuple[str,str]] = (),
+                              apply_camera_timing : bool = True) -> tuple[th.Tensor, th.Tensor]:
+        if camera_name not in self._cname2cid:
+            raise RuntimeError(f"Unknown camera '{camera_name}', cameras are {list(self._cname2cid.keys())}")
+        unknown_links = [ln for ln in link_names if ln not in self._lname2lid]
+        if unknown_links:
+            raise RuntimeError(f"Unknown links {unknown_links}")
+        self._forward_if_needed()
+        self._reset_camera_frames_if_needed()
+        mjx_data = self._sim_state.mjx_data
+        if apply_camera_timing and camera_name in self._camera_frames:
+            mjx_data, _ = MjxAdapter._camera_frame_data_jax(self._camera_frames[camera_name], mjx_data,
+                                                            self._sim_state.sim_substeps)
+        cam_pose, links_pose = MjxAdapter._camera_view_poses_jax(mjx_data.cam_xpos, mjx_data.cam_xmat,
+                                                                 mjx_data.xpos, mjx_data.xmat,
+                                                                 self._cname2cid[camera_name],
+                                                                 jnp.array([self._lname2lid[ln] for ln in link_names],
+                                                                           dtype=jnp.int32, device=self._jax_device))
+        return jax2th_copy(cam_pose, th_device=self._out_th_device), jax2th_copy(links_pose, th_device=self._out_th_device)
+
+    @staticmethod
+    @partial(jit_th_synced, static_argnames=["cam_id"])
+    def _camera_view_poses_jax(cam_xpos, cam_xmat, xpos, xmat, cam_id : int, link_ids : jnp.ndarray):
+        """The optical frame of a camera and the frames of some bodies, as (vec, 7) and (vec, nlinks, 7)."""
+        def to_quat_xyzw(mats):
+            flat = mats.reshape(-1, 3, 3)
+            return jax.scipy.spatial.transform.Rotation.from_matrix(flat).as_quat().reshape(mats.shape[:-2]+(4,))
+        vec_size = cam_xpos.shape[0]
+        # The MuJoCo camera looks along its -z with +y up: the optical frame is it turned by pi about its x
+        optical_mat = cam_xmat[:, cam_id].reshape(vec_size, 3, 3)*jnp.array([1.0, -1.0, -1.0])
+        cam_pose = jnp.concatenate([cam_xpos[:, cam_id], to_quat_xyzw(optical_mat)], axis=-1)
+        links_mat = xmat[:, link_ids].reshape(vec_size, link_ids.shape[0], 3, 3)
+        links_pose = jnp.concatenate([xpos[:, link_ids], to_quat_xyzw(links_mat)], axis=-1)
+        return cam_pose, links_pose
+
+    @override
     def get_camera_images(self,  requestedCameras : list[str],
                                  rgb : bool = True,
                                  depth : bool = False,
