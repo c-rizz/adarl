@@ -1,6 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 import adarl.utils.spaces as spaces
+import math
 import numpy as np
 import torch as th
 from typing import final, TypeVar, Mapping, Generic
@@ -371,6 +372,13 @@ class BaseVecEnv(ABC, Generic[Observation]):
             rng = None
         else:
             rng = self._rng
-        t = th.empty(size=size, dtype=self._obs_dtype).to(device=self._th_device, non_blocking=self._th_device.type=="cuda")
-        th.nn.init.trunc_normal_(t, mean,std,min_val,max_val, generator=rng)
+        # Inverse-cdf sampling. th.nn.init.trunc_normal_ uses rejection sampling, which syncs with the gpu to check
+        # whether it is done.
+        cdf_min = 0.5*(1.0 + math.erf((min_val-mean)/(std*math.sqrt(2.0))))
+        cdf_max = 0.5*(1.0 + math.erf((max_val-mean)/(std*math.sqrt(2.0))))
+        t = th.empty(size=size, dtype=self._obs_dtype, device=self._th_device)
+        t.uniform_(2*cdf_min-1, 2*cdf_max-1, generator=rng)
+        t.erfinv_()
+        t.mul_(std*math.sqrt(2.0)).add_(mean)
+        t.clamp_(min=min_val, max=max_val)
         return t

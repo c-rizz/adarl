@@ -17,6 +17,7 @@ from adarl.adapters.BaseVecJointEffortAdapter import BaseVecJointEffortAdapter
 from adarl.adapters.BaseSimulationAdapter import ModelSpawnDef
 from adarl.utils.utils import th_quat_rotate, quat_mul_xyzw
 from adarl.utils.warp_capture import install_gc_safe_capture
+from adarl.utils.mjx_meta_hash import install_fast_mjx_meta_hash
 from adarl.utils.utils import pkgutil_get_path, exc_to_str, build_pose, to_string_tensor, quat_xyzw_between_vecs_py, DistributionDef
 from typing import Any
 import jax
@@ -34,6 +35,7 @@ import adarl.utils.dbg.ggLog as ggLog
 import torch.utils.dlpack as thdlpack
 import numpy as np
 import copy
+import collections
 from typing import Iterable, ClassVar
 import math
 from functools import partial, wraps
@@ -922,21 +924,21 @@ class AlterModelCommand(PublicCommand):
             body_frictions_ratio_change = adapter._empty_jax_array((adapter._vec_size, 0, 3), jnp.float32)
 
         if self.joint_armature_ratios is not None:
-            dof_armatures_dof_ids = adapter._sim_conf.jnt_dofadr[adapter._to_jax_ids(self.joint_armature_ratios[0])]
+            dof_armatures_dof_ids = adapter._to_jax_ids(self.joint_armature_ratios[0], to_dof_adr=True)
             dof_armatures_ratio_change = th2jax(self.joint_armature_ratios[1], jax_device=adapter._jax_device)
         else:
             dof_armatures_dof_ids = adapter._empty_jax_array((0,), jnp.int32)
             dof_armatures_ratio_change = adapter._empty_jax_array((adapter._vec_size, 0), jnp.float32)
 
         if self.joint_damping_ratios is not None:
-            dof_dampings_dof_ids = adapter._sim_conf.jnt_dofadr[adapter._to_jax_ids(self.joint_damping_ratios[0])]
+            dof_dampings_dof_ids = adapter._to_jax_ids(self.joint_damping_ratios[0], to_dof_adr=True)
             dof_dampings_ratio_change = th2jax(self.joint_damping_ratios[1], jax_device=adapter._jax_device)
         else:
             dof_dampings_dof_ids = adapter._empty_jax_array((0,), jnp.int32)
             dof_dampings_ratio_change = adapter._empty_jax_array((adapter._vec_size, 0), jnp.float32)
 
         if self.joint_frictionloss_ratios is not None:
-            dof_frictionloss_dof_ids = adapter._sim_conf.jnt_dofadr[adapter._to_jax_ids(self.joint_frictionloss_ratios[0])]
+            dof_frictionloss_dof_ids = adapter._to_jax_ids(self.joint_frictionloss_ratios[0], to_dof_adr=True)
             dof_frictionloss_ratio_change = th2jax(self.joint_frictionloss_ratios[1], jax_device=adapter._jax_device)
         else:
             dof_frictionloss_dof_ids = adapter._empty_jax_array((0,), jnp.int32)
@@ -1385,6 +1387,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
             raise ValueError(f"warp_graph_mode='{warp_graph_mode}' renders unlit images before mujoco 3.17, use 'WARP' with rendering")
         if mjx_impl == "warp" or render_backend == "warp":
             install_gc_safe_capture()
+        install_fast_mjx_meta_hash()
 
         self._realtime_factor = realtime_factor
         self._sim_state = SimState( mjx_data=jnp.empty((0,), device = jax_device), # type: ignore
@@ -1434,6 +1437,8 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         self._visualize_xfrc_applied = True
         self._all_vecs = jnp.ones((vec_size,), dtype=bool, device=self._jax_device)
         self._no_vecs = jnp.zeros((vec_size,), dtype=bool, device=self._jax_device)
+        self._empty_jax_arrays : dict[tuple, jnp.ndarray] = {}
+        self._jax_ids_cache : collections.OrderedDict[tuple[int, bool], tuple[jax.Array, jnp.ndarray, jnp.ndarray]] = collections.OrderedDict()
         self._all_vecs_th = th.ones((vec_size,), dtype=th.bool, device=self._out_th_device)
         self._no_vecs_th = th.zeros((vec_size,), dtype=th.bool, device=self._out_th_device)
         self._all_vecs_thcpu = th.ones((vec_size,), dtype=th.bool, device="cpu")
@@ -3838,10 +3843,32 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         record_region_end("MjxAdapter.setJointsAndLinksStateDirect")
 
     def _empty_jax_array(self, shape : tuple[int, ...], dtype) -> jnp.ndarray:
-        return jnp.empty(shape, dtype=dtype, device=self._jax_device)
+        # jax arrays are immutable, so the same empty array can be handed out every time
+        key = (tuple(shape), jnp.dtype(dtype))
+        arr = self._empty_jax_arrays.get(key)
+        if arr is None:
+            arr = jnp.empty(shape, dtype=dtype, device=self._jax_device)
+            self._empty_jax_arrays[key] = arr
+        return arr
 
-    def _to_jax_ids(self, ids : Sequence[int] | np.ndarray | jnp.ndarray) -> jnp.ndarray:
-        return jnp.array(ids, dtype=jnp.int32, device=self._jax_device)
+    def _to_jax_ids(self, ids : Sequence[int] | np.ndarray | jnp.ndarray, to_dof_adr : bool = False) -> jnp.ndarray:
+        """ids as an int32 jax array, mapped from joint ids to dof addresses if to_dof_adr is True.
+        Results for jax arrays, which are immutable, are cached by identity, so passing the same array again is free."""
+        if not isinstance(ids, jax.Array):
+            jids = jnp.array(ids, dtype=jnp.int32, device=self._jax_device)
+            return self._sim_conf.jnt_dofadr[jids] if to_dof_adr else jids
+        key = (id(ids), to_dof_adr)
+        cached = self._jax_ids_cache.get(key)
+        if cached is not None and cached[0] is ids and cached[1] is self._sim_conf.jnt_dofadr:
+            self._jax_ids_cache.move_to_end(key)
+            return cached[2]
+        jids = jnp.asarray(ids, dtype=jnp.int32, device=self._jax_device)
+        if to_dof_adr:
+            jids = self._sim_conf.jnt_dofadr[jids]
+        self._jax_ids_cache[key] = (ids, self._sim_conf.jnt_dofadr, jids) # holding ids keeps its id() from being reused
+        if len(self._jax_ids_cache) > 64:
+            self._jax_ids_cache.popitem(last=False)
+        return jids
 
     def _vec_mask_to_jax(self, vec_mask : th.Tensor | None) -> jnp.ndarray:
         if vec_mask is None:

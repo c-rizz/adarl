@@ -256,6 +256,32 @@ class _InternalSetCurrentJointImpedanceCommand(_InternalCommand):
         sim_state = sim_state.replace_d({"cmds_queue_times" : new_queue_times, "cmds_queue" : new_queue})
         return sim_state
 
+@dataclass(frozen=True)
+class SetReferenceFilterCommand(PublicCommand):
+    """Command equivalent of MjxJointImpedanceAdapter.set_reference_filter."""
+    reference_filter_cutoff_frequency : th.Tensor
+    vec_mask : th.Tensor | None = None
+
+    def build_internal_command(self, adapter : MjxJointImpedanceAdapter) -> _InternalCommand:
+        # The cutoff frequencies live in sim_conf, which run_command_sequence reads after building the commands
+        adapter._set_ref_filter_cutoff_freqs(self.reference_filter_cutoff_frequency, self.vec_mask)
+        return _InternalSetReferenceFilterCommand(vec_mask=adapter._vec_mask_to_jax(self.vec_mask))
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class _InternalSetReferenceFilterCommand(_InternalCommand):
+    vec_mask : jnp.ndarray
+
+    def has_effect(self) -> bool:
+        return True
+
+    def marks_forward_needed(self) -> bool:
+        return False
+
+    def run_jax(self, adapter : MjxJointImpedanceAdapter, sim_state : SimStateJimp, sim_conf : SimConfJimp, static_sim_conf : StaticSimConf) -> SimStateJimp:
+        return adapter._reset_filters_jax(sim_state, sim_conf, reset_state=False, vec_mask=self.vec_mask)
+
 class MjxJointImpedanceAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
     """ Adapter that implements joint impedance control on top of the MjxAdapter.
     Together with MjxAdapter, this is the most mature and feature-complete adapter in the ADARL suite."""
@@ -347,8 +373,9 @@ class MjxJointImpedanceAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
                                         filtered_pve_states = jnp.empty((vec_size,0,3), device = jax_device),
                                         impulse_startends_stime=jnp.empty((0,), device = jax_device),
                                         impulses_xfrc=jnp.empty((0,), device = jax_device),
-                                        ref_filter_coeffs=jnp.empty((vec_size,0,5), device = jax_device),
-                                        ref_filter_state=jnp.zeros((vec_size,0,5), device = jax_device),
+                                        # same shapes _reset_filters_jax produces: coeffs (vec, 5), state (vec, joints, pve, 5)
+                                        ref_filter_coeffs=jnp.zeros((vec_size,5), device = jax_device),
+                                        ref_filter_state=jnp.zeros((vec_size,0,3,5), device = jax_device),
                                         mon_links_stats_arr_v=jnp.empty((0,), device = jax_device),
                                         mon_joint_state_pveae=self._sim_state.mon_joint_state_pveae,
                                         mon_link_state=self._sim_state.mon_link_state,
@@ -366,7 +393,7 @@ class MjxJointImpedanceAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
             self._use_exponential_reference_filter = False
         else:
             raise RuntimeError(f"Unknown reference filter mode '{reference_filter_mode}'")
-        self._ref_filter_cutoff_freqs_th = th.as_tensor(reference_filter_cutoff_frequency).expand(self.vec_size()).clone()
+        self._ref_filter_cutoff_freqs_th = th.as_tensor(reference_filter_cutoff_frequency, dtype=th.float32, device=self._out_th_device).expand(self.vec_size()).clone()
         pv_ref_filter_decimation_time = 0.05 # 90% of the filtered value comes from this duration
         pv_ref_filter_alpha = 0.1**(1/(pv_ref_filter_decimation_time/self._sim_step_dt))
         self._sim_conf = SimConfJimp(   monitored_qpadr=self._sim_conf.monitored_qpadr,
@@ -629,8 +656,9 @@ class MjxJointImpedanceAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
                                                      "cmds_queue_times" : jnp.full(fill_value=float("+inf"), shape=(self._vec_size, self._queue_size), dtype=jnp.float32, device=self._jax_device)})
         
     @partial(jax.jit, donate_argnames=("sim_state",), static_argnames=("self","reset_state"))
-    def _reset_filters_jax(self, sim_state : SimStateJimp , sim_conf : SimConfJimp, reset_state : bool = True):
-        
+    def _reset_filters_jax(self, sim_state : SimStateJimp , sim_conf : SimConfJimp, reset_state : bool = True, vec_mask : jnp.ndarray | None = None):
+        """Reset the filters of the envs in vec_mask (all envs if vec_mask is None)."""
+
         current_pve = MjxJointImpedanceAdapter._get_vec_joint_states_pveae(sim_conf, sim_state.mjx_data, sim_conf.imp_control_jids)[...,:3]
         state_repl = {  "filtered_pve_states" : current_pve}
         # For the reference filter, use commanded references from the queue if available,
@@ -647,57 +675,35 @@ class MjxJointImpedanceAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
         if reset_state:
             state_repl["ref_filter_state"] = ref_filter_state
             state_repl["filtered_pv_references"] = ref_pv
+        if vec_mask is not None:
+            state_repl = {k : _keep_frozen(vec_mask, v, getattr(sim_state, k)) for k, v in state_repl.items()}
         # ggLog.info(f"resetted filter to coeffs {vec_ref_filter_coeffs} and state {ref_filter_state}")
         # ggLog.info(f"resetted refs filter")
         sim_state = sim_state.replace_d(state_repl)
         return sim_state
 
+
     def _reset_filters(self, reset_state : bool = True):
         if len(self._imp_controlled_joint_names)>0:
             # ggLog.info(f"type(mjx_model.jnt_qposadr) = {type(self._sim_state.mjx_model.jnt_qposadr)}")
             self._sim_state = self._reset_filters_jax(self._sim_state, self._sim_conf, reset_state)
-        return 
-        # sim_conf = self._sim_conf
-        # sim_state = self._sim_state
-        # if len(self._imp_controlled_joint_names)>0:
-        #     current_pve = MjxJointImpedanceAdapter._get_vec_joint_states_pveae(sim_state.mjx_model, sim_state.mjx_data, self._imp_control_jids)[...,:3]
-        #     current_pv = current_pve[:,:,:2]
-        # else:
-        #     current_pve = jnp.zeros(shape=(sim_conf.vec_size, len(self._imp_controlled_joint_names),3),
-        #                             dtype=jnp.float32,
-        #                             device=self._jax_device)
-        #     current_pv = current_pve[:,:,:2]
-        # # print(f"current_pve.shape = {current_pve.shape}")
-        # # print(f"_ref_filter_cutoff_freqs.shape = {self._ref_filter_cutoff_freqs.shape}")
-        # state_repl = {  "filtered_pve_states" : current_pve}
-        # if self._use_second_order_reference_filter:
-        #     vec_ref_filter_coeffs, ref_filter_state = _compute_filter_coeffs_and_state(th2jax(self.sim_step_duration(), self._jax_device),
-        #                                                                             self._ref_filter_cutoff_freqs,
-        #                                                                             current_pve)
-        #     # expected_coeff_shape = (sim_conf.vec_size, 5)
-        #     # if vec_ref_filter_coeffs.shape != expected_coeff_shape:
-        #     #     raise RuntimeError(f"ref_filter_coeffs shape {vec_ref_filter_coeffs.shape} does not match expected shape {expected_coeff_shape}")
-        #     # expected_state_shape = (sim_conf.vec_size, len(self._imp_controlled_joint_names), 3, 5)
-        #     # if reset_state and ref_filter_state.shape != expected_state_shape:
-        #     #     raise RuntimeError(f"ref_filter_state shape {ref_filter_state.shape} does not match expected shape {expected_state_shape}")
-        #     state_repl["ref_filter_coeffs"] = vec_ref_filter_coeffs
-        #     if reset_state:
-        #         state_repl["ref_filter_state"] = ref_filter_state
-        # elif self._use_exponential_reference_filter:
-        #     if reset_state:
-        #         state_repl["filtered_pv_references"] = current_pv
-        # # ggLog.info(f"resetted filter to coeffs {vec_ref_filter_coeffs} and state {ref_filter_state}")
-        # # ggLog.info(f"resetted refs filter")
-        # self._sim_state = sim_state.replace_d(state_repl)
-        
-    def set_reference_filter(self, reference_filter_cutoff_frequency : th.Tensor, vec_mask : th.Tensor | None = None):
+
+
+    def _set_ref_filter_cutoff_freqs(self, reference_filter_cutoff_frequency : th.Tensor, vec_mask : th.Tensor | None = None):
+        """Set the cutoff frequencies of the envs in vec_mask (all envs if None) in sim_conf, without recomputing the filter coefficients."""
+        new_freqs = th.as_tensor(reference_filter_cutoff_frequency,
+                                 dtype=self._ref_filter_cutoff_freqs_th.dtype,
+                                 device=self._ref_filter_cutoff_freqs_th.device).expand(self.vec_size())
         if vec_mask is not None:
-            th.where(vec_mask, self._ref_filter_cutoff_freqs_th, reference_filter_cutoff_frequency, out=self._ref_filter_cutoff_freqs_th)
+            self._ref_filter_cutoff_freqs_th = th.where(vec_mask, new_freqs, self._ref_filter_cutoff_freqs_th)
         else:
-            self._ref_filter_cutoff_freqs_th = reference_filter_cutoff_frequency.expand(self.vec_size())
+            self._ref_filter_cutoff_freqs_th = new_freqs.clone()
         ref_filter_cutoff_freqs = th2jax(self._ref_filter_cutoff_freqs_th, self._jax_device)
         self._sim_conf = self._sim_conf.replace_d({"ref_filter_cutoff_freqs" : ref_filter_cutoff_freqs})
-        self._sim_state = self._reset_filters_jax(self._sim_state, self._sim_conf, reset_state=False)
+
+    def set_reference_filter(self, reference_filter_cutoff_frequency : th.Tensor, vec_mask : th.Tensor | None = None):
+        self._set_ref_filter_cutoff_freqs(reference_filter_cutoff_frequency, vec_mask)
+        self._sim_state = self._reset_filters_jax(self._sim_state, self._sim_conf, reset_state=False, vec_mask=self._vec_mask_to_jax(vec_mask))
         
     def get_impedance_controlled_joints(self) -> tuple[tuple[str,str],...]:
         """Get the names of the joints that are controlled by this adapter
@@ -870,5 +876,5 @@ class MjxJointImpedanceAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
     @partial(jax.jit, static_argnames=["self"], donate_argnames=("sim_state",))
     def _set_joint_state_data(self, sim_state : SimState, sim_conf : SimConf, vec_mask_jnp : jnp.ndarray, qpadr_qvadr : jnp.ndarray, js_pve : jnp.ndarray):
         sim_state = super()._set_joint_state_data(sim_state, sim_conf, vec_mask_jnp, qpadr_qvadr, js_pve)
-        sim_state = self._reset_filters_jax(sim_state, sim_conf)
+        sim_state = self._reset_filters_jax(sim_state, sim_conf, vec_mask=vec_mask_jnp)
         return sim_state

@@ -576,8 +576,6 @@ def masked_assign(original : th.Tensor, row_mask : th.Tensor, newvalues : th.Ten
     newvalues : th.Tensor
         _description_
     """
-    if not isinstance(newvalues, th.Tensor):
-        newvalues = th.as_tensor(newvalues)
     # ggLog.info(f"mask.size() = {row_mask.size()}")
     # ggLog.info(f"newvalues.size() = {newvalues.size()}")
     # ggLog.info(f"moriginalask.size() = {original.size()}")
@@ -585,11 +583,15 @@ def masked_assign(original : th.Tensor, row_mask : th.Tensor, newvalues : th.Ten
         raise RuntimeError(f"row_mask must be of size ({(original.size()[0],)}), but it is {row_mask.size()}")
     # mask = row_mask.expand(original.size()[::-1]).T # expand the row mask into lower dimension (like a reverse broadcast)
     mask = expand_tensor_into_lower_dims(row_mask, original.size())
+    # python scalars are used as they are: as a cpu tensor they would need a host to device copy, which syncs
     if inplace:
-        th.where(mask,
-                newvalues.to(device=original.device, non_blocking=original.device.type == "cuda"), # nonblocking is unsafe for transfers to cpu
-                original,
-                out=original)
+        if isinstance(newvalues, th.Tensor):
+            th.where(mask,
+                    newvalues.to(device=original.device, non_blocking=original.device.type == "cuda"), # nonblocking is unsafe for transfers to cpu
+                    original,
+                    out=original)
+        else:
+            original.masked_fill_(mask, newvalues)
         return original
     else:
         return th.where(mask, newvalues, original)
