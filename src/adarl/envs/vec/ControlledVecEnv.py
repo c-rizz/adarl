@@ -82,9 +82,12 @@ class ControlledVecEnv(Generic[EnvAdapterType, Observation], BaseVecEnv[Observat
                 break
             else:
                 if residual_step_length > 0:
-                    if not self._allow_multiple_steps:
-                        raise RuntimeError(f"Simulation stepped less than required step length ({estimated_step_duration_sec}<{self._intendedStepLength_sec})\n"
-                                           f"Tolerance is {self._step_precision_tolerance}, increase it to ignore these errors")
+                    msg =   f"Simulation stepped less than required step length ({estimated_step_duration_sec}<{self._intendedStepLength_sec})\n" \
+                            f"Tolerance is {self._step_precision_tolerance}, increase it to ignore these errors" 
+                    if self._allow_multiple_steps:
+                        ggLog.warn(msg)
+                    else:
+                        raise RuntimeError(msg)
                 else:
                     ggLog.warn( f"Simulation stepped more than required step length ({estimated_step_duration_sec}>{self._intendedStepLength_sec})\n"
                                 f"Tolerance is {self._step_precision_tolerance}, increase it to ignore these errors")

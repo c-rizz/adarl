@@ -196,14 +196,17 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
 
         self._jimpedance_controlled_joints_jids = np.array([self._xbotjname_to_jid[jn] for model_name,jn in self._jimpedance_controlled_joints])
         if self._camzmq_url is not None and self._cameras is None:
+            # Env time is the server's clock, simulation time on a simulated robot: the ages are scaled by its rate
             self._cameras = CamZmqCameras(self._camzmq_url, out_th_device=self._torch_device,
                                           env_time=self.getEnvTimeFromStartup,
                                           camera_names=self._camzmq_camera_names,
-                                          max_frame_age_sec=self._max_frame_age_sec)
+                                          max_frame_age_sec=self._max_frame_age_sec,
+                                          server_rate=self._xbot_zmq_client.get_server_rate)
         if self._simpleposes_url is not None and self._links is None:
             self._links = SimplePosesLinks(self._simpleposes_url, out_th_device=self._torch_device,
                                            link_names=self._simpleposes_link_names,
-                                           max_pose_age_sec=self._max_pose_age_sec)
+                                           max_pose_age_sec=self._max_pose_age_sec,
+                                           server_rate=self._xbot_zmq_client.get_server_rate)
         self._started = True
 
     def destroy_scenario(self, **kwargs):

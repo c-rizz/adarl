@@ -2,7 +2,7 @@
 import os
 os.environ["MUJOCO_GL"] = "egl"
 import mujoco
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, Sequence
 
 from mujoco import mjx
 from mujoco.mjx._src.io import _get_contact
@@ -536,6 +536,20 @@ def model_element_prefix(model_name : str, unprefixed_models : set[str] | frozen
     return "" if model_name in unprefixed_models else model_name + model_element_separator
 
 
+def model_root_body_name(spec : mjutils._MjSpec, model_name : str,
+                         unprefixed_models : set[str] | frozenset[str] = frozenset()) -> str:
+    """Name of the body of model_name attached to the world in the merged spec, whose subtree holds all of the
+    model's bodies. Raises if the model has no such body or more than one, or if it is unprefixed, as then its
+    bodies cannot be told apart from the other models'."""
+    if model_name in unprefixed_models:
+        raise RuntimeError(f"model '{model_name}' is unprefixed, its root body cannot be found by name")
+    prefix = model_element_prefix(model_name, unprefixed_models)
+    roots = [body.name for body in spec.worldbody.bodies if body.name.startswith(prefix)]
+    if len(roots) != 1:
+        raise RuntimeError(f"model '{model_name}' must have exactly one body attached to the world, found {roots}")
+    return roots[0]
+
+
 def aggregate_models(models : list[ModelSpawnDef],
                      add_ground : bool,
                      add_sky : bool,
@@ -543,7 +557,8 @@ def aggregate_models(models : list[ModelSpawnDef],
                      log_folder : str | None,
                      uneven_ground : bool = False,
                      geom_overrides : dict[str, dict[str, Any]] | None = None,
-                     contact_pairs : list[tuple[str, str]] | None = None,
+                     contact_pairs : list[tuple[str, str] | str] | None = None,
+                     excluded_body_pairs : list[tuple[str, str]] | None = None,
                      opt_preset : str | None = None,
                      opt_overrides : dict[str, Any] | None = None,
                      revolute_dof_armature_override  : DofOverride = None,
@@ -586,10 +601,16 @@ def aggregate_models(models : list[ModelSpawnDef],
         Optional per-geom field overrides applied to the merged spec before compile.
         Maps geom name -> {field_name: value}, e.g. {"robot#foot": {"solimp": [0.9, 0.95, 0.001, 0.5, 2]}}.
         Note that attached geoms are prefixed with `<modelname>#` (model_element_separator).
-    contact_pairs : list[tuple[str, str]] | None
+    contact_pairs : list[tuple[str, str] | str] | None
         Optional list of (body_a, body_b) body-name pairs to monitor for contact. One
         mjSENS_CONTACT sensor named `__pair_<i>__` is injected per pair (warp backend only;
         the JAX backend reads contacts directly). Body names must exist in the merged spec.
+        An entry that is a model name instead monitors the model's contacts with itself: its
+        sensor matches the subtree of the model's root body (see model_root_body_name) with
+        itself, so it counts the contacts between any two of the model's bodies.
+    excluded_body_pairs : list[tuple[str, str]] | None
+        Optional list of (body_a, body_b) body-name pairs that never collide, as MJCF's
+        <contact><exclude>: whatever their collision masks, no contact is generated between them.
     opt_preset : str | None
         Name of a solver/integrator preset to apply to the spec options (see
         apply_opt_preset_to_spec / _apply_opt_preset_to_opt). None leaves the MuJoCo defaults.
@@ -772,23 +793,41 @@ def aggregate_models(models : list[ModelSpawnDef],
                 apply_adarl_directive(geom, directive_tag, attrib)
                 ggLog.info(f"<adarl>: applied <{directive_tag} {attrib}> to geom '{geom_name}'")
 
+    if excluded_body_pairs:
+        for i, (body_a, body_b) in enumerate(excluded_body_pairs):
+            for body in (body_a, body_b):
+                if big_speck.body(body) is None:
+                    raise RuntimeError(f"excluded_body_pairs[{i}]: no body named '{body}' in the merged spec")
+            exclude = big_speck.add_exclude()
+            exclude.bodyname1 = body_a
+            exclude.bodyname2 = body_b
+
     # Inject one mjSENS_CONTACT sensor per monitored body pair (warp backend only — JAX reads
     # mjx_data.contact directly). Sensors are named __pair_<i>__ so adrs can be recovered
     # post-compile by name. intprm encoding: [num, reduce_code, data_field_bitmask] where
     # data="found" maps to bitmask 1.
     if contact_pairs:
-        for i, (body_a, body_b) in enumerate(contact_pairs):
-            if big_speck.body(body_a) is None:
-                raise RuntimeError(f"contact_pairs[{i}]: no body named '{body_a}' in the merged spec")
-            if big_speck.body(body_b) is None:
-                raise RuntimeError(f"contact_pairs[{i}]: no body named '{body_b}' in the merged spec")
+        for i, pair in enumerate(contact_pairs):
             sens = big_speck.add_sensor()
             sens.name = f"__pair_{i}__"
             sens.type = mjutils._mjtSensor.mjSENS_CONTACT
-            sens.objtype = mjutils._mjtObj.mjOBJ_BODY
-            sens.objname = body_a
-            sens.reftype = mjutils._mjtObj.mjOBJ_BODY
-            sens.refname = body_b
+            if isinstance(pair, str):
+                # The model against itself: XBODY matches a body's whole subtree
+                root = model_root_body_name(big_speck, pair, unprefixed_models)
+                sens.objtype = mjutils._mjtObj.mjOBJ_XBODY
+                sens.objname = root
+                sens.reftype = mjutils._mjtObj.mjOBJ_XBODY
+                sens.refname = root
+            else:
+                body_a, body_b = pair
+                if big_speck.body(body_a) is None:
+                    raise RuntimeError(f"contact_pairs[{i}]: no body named '{body_a}' in the merged spec")
+                if big_speck.body(body_b) is None:
+                    raise RuntimeError(f"contact_pairs[{i}]: no body named '{body_b}' in the merged spec")
+                sens.objtype = mjutils._mjtObj.mjOBJ_BODY
+                sens.objname = body_a
+                sens.reftype = mjutils._mjtObj.mjOBJ_BODY
+                sens.refname = body_b
             sens.intprm = [1, 0, 1]
 
     if orthographic_camera is not None:
@@ -826,13 +865,16 @@ def aggregate_models(models : list[ModelSpawnDef],
 def compute_collision_masks(mj_model : mjutils._MjModel,
                             links : dict[tuple[str,str], int],
                             link_group_collisions : list[tuple[tuple[str,str], list[tuple[str,str]]]],
-                            explicit_groups : list[tuple[tuple[str,str],...]] = []):
+                            explicit_groups : list[tuple[tuple[str,str],...]] = [],
+                            self_colliding_links : Sequence[tuple[str,str]] = ()):
     """Collision masks (contype, conaffinity) of the geoms and bodies of mj_model that make each link collide only
     with the links it is given.
 
     The links are grouped into the smallest set of groups that always collide together, each group is one bit of
     the masks, so there can be at most 32 groups. Visual geoms (contype and conaffinity both 0) are left as they are.
-    A link that is not in link_group_collisions collides with nothing.
+    A link that is not in link_group_collisions collides with nothing, except for self_colliding_links: these
+    also all collide with each other, through one more bit that they all have in both masks. MuJoCo still skips the
+    pairs of a body and its parent, and the pairs excluded in the model (<contact><exclude>).
 
     Parameters
     ----------
@@ -846,6 +888,8 @@ def compute_collision_masks(mj_model : mjutils._MjModel,
         links (BaseVecSimulationAdapter.expand_link_group_collisions).
     explicit_groups : list[tuple[tuple[str,str],...]]
         Collision groups to have in addition to the computed ones.
+    self_colliding_links : Sequence[tuple[str,str]]
+        Links that collide with each other, on top of what link_group_collisions says.
 
     Returns
     -------
@@ -900,8 +944,17 @@ def compute_collision_masks(mj_model : mjutils._MjModel,
                 link_colliding_groups[link].append(i)
     ggLog.info(f"link_colliding_groups = \n{ pprint.pformat(link_colliding_groups)}")
 
-    if len(best_collision_groups) > 32:
-        raise RuntimeError(f"Detected more than 32 separate collision groups. Cannot represent in Mujoco collision masks.")
+    self_colliding_links = {tuple(l) for l in self_colliding_links}
+    self_collision_bit = 0
+    if len(self_colliding_links) > 0:
+        unknown = [l for l in self_colliding_links if l not in links]
+        if len(unknown) > 0:
+            raise RuntimeError(f"self_colliding_links has links that are not in the model: {unknown}")
+        self_collision_bit = 1<<len(best_collision_groups)
+    num_bits = len(best_collision_groups) + (1 if len(self_colliding_links) > 0 else 0)
+    if num_bits > 32:
+        raise RuntimeError(f"Detected {num_bits} separate collision groups (self collisions included), more than "
+                           f"the 32 that Mujoco collision masks can represent.")
 
     all_links = list(links.keys())
     for l in all_links:
@@ -924,10 +977,13 @@ def compute_collision_masks(mj_model : mjutils._MjModel,
         contype_mask = 0
         for gid in link_to_group_ids[l]:
             contype_mask |= 1<<gid
-        link_contypes[l] = contype_mask
         conaffinity_mask = 0
         for gid in link_colliding_groups[l]:
             conaffinity_mask |= 1<<gid
+        if l in self_colliding_links:
+            contype_mask |= self_collision_bit
+            conaffinity_mask |= self_collision_bit
+        link_contypes[l] = contype_mask
         link_conaffinity[l] = conaffinity_mask
 
     body_contype = mj_model.body_contype.copy()

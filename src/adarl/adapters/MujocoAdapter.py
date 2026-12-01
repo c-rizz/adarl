@@ -15,7 +15,7 @@ import time
 from typing import Sequence, Any
 from typing_extensions import override
 
-from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter
+from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter, _is_self_collision_pair
 from adarl.adapters.BaseVecJointEffortAdapter import BaseVecJointEffortAdapter
 from adarl.adapters.BaseVecAdapter import Renderings
 from adarl.adapters.BaseSimulationAdapter import ModelSpawnDef
@@ -146,9 +146,13 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         self._ground_rgba = ground_rgba
         self._render_znear = render_znear
         self._render_shadows = render_shadows
-        self._monitored_collision_pairs : list[tuple[tuple[str,str], tuple[str,str]]] = []
+        self._monitored_collision_pairs : list[tuple[tuple[str,str], tuple[str,str]] | tuple[str,str]] = []
         self._monitored_collision_body_pairs = np.empty((0, 2), dtype=np.int64)
         self._monitored_collision_pair_to_idx : dict[tuple[int,int], int] = {}
+        # Monitored contacts of a model with itself: model name -> (index among the monitored pairs, model's body ids)
+        self._monitored_self_collisions : dict[str, tuple[int, frozenset[int]]] = {}
+        self._self_collision_models : list[str] = []
+        self._self_collision_excluded_pairs : list[tuple[tuple[str,str], tuple[str,str]]] = []
 
     def _ensure_ready(self):
         if self._mj_model is None or self._batch is None:
@@ -234,6 +238,8 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                                           discardvisual=self._discardvisual,
                                           log_folder=scenario_logs_folder,
                                           geom_overrides=self._geom_overrides,
+                                          excluded_body_pairs=[(self._pair_to_mj_name(a), self._pair_to_mj_name(b))
+                                                               for a, b in self._self_collision_excluded_pairs],
                                           ground_rgba=self._ground_rgba,
                                           render_znear=self._render_znear)
         self._mj_model = apply_opt_preset(self._mj_model, self._opt_preset, self._opt_override)
@@ -264,9 +270,9 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
 
         self._renderer_cache.clear()
         self._build_name_maps()
-        if default_link_group_collisions is not None:
+        if default_link_group_collisions is not None or len(self._self_collision_models) > 0:
             # As MjxAdapter: each link collides only with the links it is given, the others with nothing
-            self._apply_collision_masks(default_link_group_collisions)
+            self._apply_collision_masks(default_link_group_collisions or [])
             self._model_changed()
             self._batch_forward()
         self._resolve_monitored_collision_pairs()
@@ -451,9 +457,16 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         """Resolve the buffered monitored collision pairs to body-id pairs. Called from
         build_scenario, once the link name maps exist."""
         num_pairs = len(self._monitored_collision_pairs)
-        self._monitored_collision_body_pairs = np.empty((num_pairs, 2), dtype=np.int64)
+        self._monitored_collision_body_pairs = np.full((num_pairs, 2), -1, dtype=np.int64)
         self._monitored_collision_pair_to_idx = {}
+        self._monitored_self_collisions = {}
         for idx, (link_a, link_b) in enumerate(self._monitored_collision_pairs):
+            if _is_self_collision_pair((link_a, link_b)):
+                bodies = frozenset(lid for (model, _), lid in self._lname2lid.items() if model == link_a)
+                if len(bodies) == 0:
+                    raise RuntimeError(f"Monitored self collisions of model '{link_a}', which is not in the scenario")
+                self._monitored_self_collisions[link_a] = (idx, bodies)
+                continue
             body_a = self._lname2lid[tuple(link_a)]
             body_b = self._lname2lid[tuple(link_b)]
             self._monitored_collision_body_pairs[idx] = (body_a, body_b)
@@ -465,9 +478,12 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
     def get_collision_pair_ids(self, collision_pairs: Sequence[tuple[tuple[str, str], tuple[str, str]]]) -> th.Tensor:
         indices = []
         for pair in collision_pairs:
-            body_a = self._lname2lid[tuple(pair[0])]
-            body_b = self._lname2lid[tuple(pair[1])]
-            idx = self._monitored_collision_pair_to_idx.get((body_a, body_b))
+            if _is_self_collision_pair(pair):
+                idx = self._monitored_self_collisions[pair[0]][0] if pair[0] in self._monitored_self_collisions else None
+            else:
+                body_a = self._lname2lid[tuple(pair[0])]
+                body_b = self._lname2lid[tuple(pair[1])]
+                idx = self._monitored_collision_pair_to_idx.get((body_a, body_b))
             if idx is None:
                 raise KeyError(f"Collision pair {pair} is not in monitored collision pairs")
             indices.append(idx)
@@ -480,7 +496,8 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         """(vec_size, num_pairs) bool tensor: which monitored pairs are in contact right now.
 
         A pair is in contact if any active MuJoCo contact (dist < includemargin) is between a
-        geom of body_a and a geom of body_b, in either order (matching MjxAdapter semantics).
+        geom of body_a and a geom of body_b, in either order (matching MjxAdapter semantics). A model's
+        contacts with itself, (model, model), are in contact if any is between two of the model's bodies.
         """
         num_pairs = len(self._monitored_collision_pairs)
         mask = np.zeros((self._vec_size, num_pairs), dtype=bool)
@@ -501,6 +518,9 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
             for idx in range(num_pairs):
                 body_a, body_b = self._monitored_collision_body_pairs[idx]
                 if (int(body_a), int(body_b)) in colliding:
+                    mask[env, idx] = True
+            for idx, bodies in self._monitored_self_collisions.values():
+                if any(a in bodies and b in bodies for a, b in colliding):
                     mask[env, idx] = True
         return th.as_tensor(mask, device=self._out_th_device)
 
@@ -979,9 +999,20 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         link_group_collisions, explicit_groups = self.expand_link_group_collisions(link_group_collisions,
                                                                                   self._lname2lid.keys(),
                                                                                   explicit_groups)
+        # The models set with set_self_collisions keep colliding with themselves through any mask change
+        self_colliding_links = [l for l in self._lname2lid if l[0] in self._self_collision_models]
         geom_contype, geom_conaffinity, body_contype, body_conaffinity, self._linkgroup_to_id = \
-            compute_collision_masks(self._mj_model, self._lname2lid, link_group_collisions, explicit_groups)
+            compute_collision_masks(self._mj_model, self._lname2lid, link_group_collisions, explicit_groups,
+                                    self_colliding_links=self_colliding_links)
         return geom_contype, geom_conaffinity, body_contype, body_conaffinity
+
+    @override
+    def set_self_collisions(self, models : Sequence[str],
+                            excluded_link_pairs : Sequence[tuple[tuple[str,str], tuple[str,str]]] = ()):
+        if self._mj_model is not None:
+            raise RuntimeError("Self collisions cannot be changed after build_scenario has been called.")
+        self._self_collision_models = list(models)
+        self._self_collision_excluded_pairs = [(tuple(a), tuple(b)) for a, b in excluded_link_pairs]
 
     def _apply_collision_masks(self, link_group_collisions: list[tuple[tuple[str, str], list[tuple[str, str]]]],
                                explicit_groups: list[tuple[tuple[str, str], ...]] = []):

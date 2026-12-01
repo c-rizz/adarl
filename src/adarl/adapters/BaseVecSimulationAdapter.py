@@ -9,6 +9,18 @@ import adarl.utils.dbg.ggLog as ggLog
 import torch as th
 
 
+def _is_self_collision_pair(pair) -> bool:
+    """Whether a monitored collision pair is (model, model), a model's contacts with itself, rather than a pair of
+    (model, link) links. A bare model name paired with anything else is an error."""
+    a, b = pair
+    if isinstance(a, str) or isinstance(b, str):
+        if not (isinstance(a, str) and a == b):
+            raise ValueError(f"A monitored collision pair is either two (model, link) links or the same model name "
+                             f"twice, got {pair}")
+        return True
+    return False
+
+
 class BaseVecSimulationAdapter(BaseVecAdapter):
     """ Interface for implementing vectorized simulation-backed adapters. """
 
@@ -293,7 +305,7 @@ class BaseVecSimulationAdapter(BaseVecAdapter):
         episodes start. Without camera timings there is nothing to drop."""
         pass
 
-    def set_monitored_collision_pairs(self, collision_pairs: Sequence[tuple[tuple[str,str], tuple[str,str]]]):
+    def set_monitored_collision_pairs(self, collision_pairs: Sequence[tuple[tuple[str,str], tuple[str,str]] | tuple[str,str]]):
         """Set collision pairs to monitor. Must be called before build_scenario.
 
         Pairs are buffered here and resolved to body ids / sensor adrs inside build_scenario,
@@ -302,9 +314,29 @@ class BaseVecSimulationAdapter(BaseVecAdapter):
 
         Parameters
         ----------
-        collision_pairs : Sequence[tuple[tuple[str,str], tuple[str,str]]]
+        collision_pairs : Sequence[tuple[tuple[str,str], tuple[str,str]] | tuple[str,str]]
             List of link name pairs to monitor for collisions.
-            Each pair is ((model_a, link_a), (model_b, link_b)).
+            Each pair is ((model_a, link_a), (model_b, link_b)), or (model, model), the same model name twice, for
+            any contact between two links of that model (see set_self_collisions).
+        """
+        raise NotImplementedError()
+
+    def set_self_collisions(self, models : Sequence[str],
+                            excluded_link_pairs : Sequence[tuple[tuple[str,str], tuple[str,str]]] = ()):
+        """Make the links of each of models collide with each other, except excluded_link_pairs. Must be called
+        before build_scenario.
+
+        This is on top of the collisions set with build_scenario's default_link_group_collisions or
+        set_body_collisions. A link never collides with its parent, and excluded_link_pairs never collide at all,
+        not even through those collisions.
+
+        Parameters
+        ----------
+        models : Sequence[str]
+            Names of the models that collide with themselves.
+        excluded_link_pairs : Sequence[tuple[tuple[str,str], tuple[str,str]]]
+            Pairs of links, ((model_a, link_a), (model_b, link_b)), that never collide, e.g. links that overlap in
+            any pose.
         """
         raise NotImplementedError()
     

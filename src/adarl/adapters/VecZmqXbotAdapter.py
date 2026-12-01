@@ -5,6 +5,7 @@ from typing_extensions import override
 from adarl.adapters.BaseVecJointImpedanceAdapter import BaseVecJointImpedanceAdapter
 from adarl.adapters.BaseVecJointPositionAdapter import BaseVecJointPositionAdapter
 from adarl.adapters.ZmqXbotAdapter import ZmqXbotAdapter
+from adarl.adapters.ZmqXbotMujocoAdapter import ZmqXbotMujocoAdapter
 from adarl.adapters.BaseVecAdapter import Renderings
 from typing import Sequence, Any, Optional
 import adarl.utils.dbg.ggLog as ggLog
@@ -203,6 +204,19 @@ class VecZmqXbotAdapter(BaseVecJointImpedanceAdapter, BaseVecJointPositionAdapte
     @override
     def resetWorld(self):
         return self._sub_adapter.resetWorld()
+
+    def can_set_links_state(self) -> bool:
+        """Whether setLinksStateDirect() is available, as it is with the robot simulated by xbot2_mujoco
+        (a ZmqXbotMujocoAdapter)."""
+        return isinstance(self._sub_adapter, ZmqXbotMujocoAdapter)
+
+    def setLinksStateDirect(self, link_names : Sequence[tuple[str,str]], link_states_pose_vel : th.Tensor,
+                            vec_mask : th.Tensor | None = None):
+        """As BaseVecSimulationAdapter.setLinksStateDirect(), available only if can_set_links_state()."""
+        if not isinstance(self._sub_adapter, ZmqXbotMujocoAdapter):
+            raise NotImplementedError(f"Cannot set link states through a {type(self._sub_adapter).__name__}")
+        if vec_mask is None or vec_mask[0]:
+            self._sub_adapter.setLinksStateDirect(link_names, link_states_pose_vel[0])
     
     @override
     def getEnvTimeFromStartup(self) -> th.Tensor:

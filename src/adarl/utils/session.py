@@ -641,8 +641,8 @@ def launchRun(runFunction,
             return ignored
         shutil.copytree(pkg_path, saved_pkgs_folder+"/"+pkg, ignore=ignore)
     # The copied packages only cover pkgs_to_save, everything else (torch, mujoco, jax, ...) is pinned
-    # down only by the environment, so record it next to them
-    save_pip_freeze(folderName+"/pip_freeze.txt")
+    # down only by the environment, so record it next to them (this way it also ends up in the model checkpoints)
+    save_pip_freeze(saved_pkgs_folder+"/pip_freeze.txt")
     
     args["launch_id"] = launch_id #Unique for each launch, even between different seeds, this way they can be grouped together
     # For run functions that start the session themselves (start_adarl=False), to pass it as reference_data_folder

@@ -1,7 +1,7 @@
 """Camera images for real-robot adapters, received with camzmq.
 
-The frames arrive at the resolution the policy's simulated camera renders at, so the environment processes them with
-the same code as in simulation. This module turns them into what get_camera_images() returns in simulation: rgb as
+The frames arrive at the resolution they are published at, which camera_info() tells, and the environment brings them
+to its simulated camera's render resolution. This module turns them into what get_camera_images() returns in simulation: rgb as
 (vec, H, W, 3) uint8, depth as (vec, H, W, 1) float32 meters with every invalid measurement mapped to INVALID_DEPTH
 except too-far (+inf) pixels, which stay +inf, and times in the adapter's env time.
 """
@@ -33,7 +33,8 @@ class CamZmqCameras:
                  camera_names : dict[str, str] | None = None,
                  max_frame_age_sec : float = 0.25,
                  first_frame_timeout_sec : float = 5.0,
-                 request_timeout_sec : float = 5.0):
+                 request_timeout_sec : float = 5.0,
+                 server_rate : Callable[[], float] | None = None):
         """
         Parameters
         ----------
@@ -42,15 +43,19 @@ class CamZmqCameras:
         out_th_device : th.device
             Default device of the returned tensors.
         env_time : Callable[[], float]
-            The adapter's current env time, which must run at real-time speed on this machine's monotonic clock
-            (as StandaloneRealAdapter's does with a realtime factor of 1): frame times are env_time() minus the age.
+            The adapter's current env time, which advances server_rate() seconds per second of this machine's
+            monotonic clock: frame times are env_time() minus the age.
         camera_names : dict[str, str] | None
             Maps the camera names the environment uses to the names they are published with. Unmapped names are used
             as they are.
         max_frame_age_sec : float
-            get_camera_images() raises if the latest frame is older than this.
+            get_camera_images() raises if the latest frame is older than this, in env time seconds.
         first_frame_timeout_sec : float
-            How long get_camera_images() waits for a camera's first frame.
+            How long get_camera_images() waits for a camera's first frame, in seconds of the monotonic clock.
+        server_rate : Callable[[], float] | None
+            The current rate of env time, in env time seconds per second of the monotonic clock: the real-time factor
+            of a simulation whose time env time follows. The frame ages, measured on the monotonic clock, are scaled
+            by it. None for a rate of 1 (env time runs at real-time speed).
         """
         try:
             import camzmq
@@ -58,6 +63,7 @@ class CamZmqCameras:
             raise ImportError("camera images over ZMQ need the camzmq package (pip install -e camzmq)") from e
         self._out_th_device = out_th_device
         self._env_time = env_time
+        self._server_rate = server_rate if server_rate is not None else (lambda: 1.0)
         self._camera_names = dict(camera_names or {})
         self._max_frame_age_sec = max_frame_age_sec
         self._first_frame_timeout_sec = first_frame_timeout_sec
@@ -101,7 +107,8 @@ class CamZmqCameras:
             if received is None:
                 raise TimeoutError(f"no frame from camera {camera!r} within {self._first_frame_timeout_sec}s")
             frame = received.frame
-            age = self._sub.age(remote, frame)
+            # In env time: a simulation slower than real time publishes its frames further apart on the monotonic clock
+            age = self._sub.age(remote, frame)*self._server_rate()
             if age > self._max_frame_age_sec:
                 raise RuntimeError(f"the latest frame of camera {camera!r} is {age*1000:.0f} ms old "
                                    f"(max_frame_age_sec={self._max_frame_age_sec}): is its publisher still running?")

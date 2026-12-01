@@ -12,7 +12,7 @@ from adarl.adapters.mujoco_utils import (add_arrow_to_renderer, aggregate_models
                                          get_renderdata_into, log_largest_dataclass_fields,
                                          model_element_separator, print_mj_model, apply_dof_overrides)
 from adarl.adapters.BaseVecAdapter import JointProperties, JointType, Renderings
-from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter
+from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter, _is_self_collision_pair
 from adarl.adapters.BaseVecJointEffortAdapter import BaseVecJointEffortAdapter
 from adarl.adapters.BaseSimulationAdapter import ModelSpawnDef
 from adarl.utils.utils import th_quat_rotate, quat_mul_xyzw
@@ -1451,8 +1451,11 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         self._mon_link_jax_to_user = th.empty((0,), dtype=th.long, device=self._out_th_device)
         self._scenario_built = False
         self._heightfield_sensor : HeightfieldSensor | None = None
-        self._monitored_collision_pairs : list[tuple[tuple[str,str], tuple[str,str]]] = []
+        self._monitored_collision_pairs : list[tuple[tuple[str,str], tuple[str,str]] | tuple[str,str]] = []
         self._monitored_collision_pair_to_idx : dict[tuple[int,int], int] = {}
+        self._monitored_self_collision_to_idx : dict[str, int] = {}
+        self._self_collision_models : list[str] = []
+        self._self_collision_excluded_pairs : list[tuple[tuple[str,str], tuple[str,str]]] = []
         self._record_joint_hist = record_whole_joint_trajectories
         ggLog.info(f"MjxAdapter initialized with record_whole_joint_trajectories={record_whole_joint_trajectories}")
         self._joints_pveae_history = []
@@ -1677,13 +1680,19 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         """Aggregate models into a single MuJoCo model. Override in subclasses to modify the model before compilation."""
         # Build post-attach body-name pairs for contact sensors. Sensors are warp-only;
         # the JAX backend keeps reading mjx_data.contact, so no sensors get injected for it.
-        contact_pairs : list[tuple[str, str]] | None = None
+        def _to_body_name(p):
+            if p == ("world", "world"):
+                return "world"
+            return p[0] + model_element_separator + p[1]
+        contact_pairs : list[tuple[str, str] | str] | None = None
         if self._mjx_impl == "warp" and len(self._monitored_collision_pairs) > 0:
-            def _to_body_name(p):
-                if p == ("world", "world"):
-                    return "world"
-                return p[0] + model_element_separator + p[1]
-            contact_pairs = [(_to_body_name(a), _to_body_name(b)) for a, b in self._monitored_collision_pairs]
+            # A model's contacts with itself are one sensor on its whole subtree, given by the model name
+            contact_pairs = [a if _is_self_collision_pair((a, b)) else (_to_body_name(a), _to_body_name(b))
+                             for a, b in self._monitored_collision_pairs]
+        elif any(_is_self_collision_pair(p) for p in self._monitored_collision_pairs):
+            raise NotImplementedError(f"Monitoring a model's contacts with itself needs mjx_impl='warp', "
+                                      f"got '{self._mjx_impl}'")
+        excluded_body_pairs = [(_to_body_name(a), _to_body_name(b)) for a, b in self._self_collision_excluded_pairs]
         orthographic_camera = None
         if self._heightfield_sensor is not None:
             orthographic_camera = (HeightfieldSensor.CAMERA_NAME,
@@ -1701,6 +1710,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                                 log_folder=log_folder,
                                 geom_overrides=self._geom_overrides,
                                 contact_pairs=contact_pairs,
+                                excluded_body_pairs=excluded_body_pairs,
                                 opt_preset=self._opt_preset,
                                 opt_overrides=self._opt_override,
                                 revolute_dof_armature_override=self._revolute_dof_armature_override,
@@ -1768,9 +1778,15 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         # The JAX backend uses the (P,2) body-id array; the warp backend uses the
         # sensor adrs recovered from the __pair_<i>__ sensors injected at compile time.
         if len(self._monitored_collision_pairs) > 0:
-            lid_pairs = [ (self._lname2lid[la], self._lname2lid[lb]) for la,lb in self._monitored_collision_pairs]
+            # A model's contacts with itself have no body pair: they only exist as a warp sensor (see _aggregate_models)
+            lid_pairs = [ (-1, -1) if _is_self_collision_pair((la, lb)) else (self._lname2lid[la], self._lname2lid[lb])
+                          for la,lb in self._monitored_collision_pairs]
             self._monitored_collision_pair_to_idx = {}
-            for idx, (a, b) in enumerate(lid_pairs):
+            self._monitored_self_collision_to_idx = {}
+            for idx, ((la, lb), (a, b)) in enumerate(zip(self._monitored_collision_pairs, lid_pairs)):
+                if _is_self_collision_pair((la, lb)):
+                    self._monitored_self_collision_to_idx[la] = idx
+                    continue
                 self._monitored_collision_pair_to_idx[(a, b)] = idx
                 self._monitored_collision_pair_to_idx[(b, a)] = idx
             self._sim_conf.monitored_collision_pairs = jnp.array(lid_pairs, device=self._jax_device, dtype=jnp.int32)
@@ -1784,10 +1800,11 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                     pair_adrs.append(int(self._mj_model.sensor_adr[sid]))
                 self._sim_conf.pair_sensor_adrs = jnp.array(pair_adrs, device=self._jax_device, dtype=jnp.int32)
 
-        if default_link_group_collisions is not None:
-            # the size of some internal fields in mjx_data (e.g. nefc) are determined by the number of possible collisions 
+        if default_link_group_collisions is not None or len(self._self_collision_models) > 0:
+            # the size of some internal fields in mjx_data (e.g. nefc) are determined by the number of possible collisions
             # So it may be necessary to set the collisions masks before creatign mjx_data
-            geom_contype, geom_conaffinity, body_contype, body_conaffinity = self._compute_collision_masks(default_link_group_collisions)
+            geom_contype, geom_conaffinity, body_contype, body_conaffinity = self._compute_collision_masks(
+                                                                                default_link_group_collisions or [])
             self._mj_model.geom_contype = geom_contype
             self._mj_model.geom_conaffinity = geom_conaffinity
             self._mj_model.body_contype = body_contype
@@ -2182,10 +2199,22 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         link_group_collisions, explicit_groups = self.expand_link_group_collisions(link_group_collisions,
                                                                                   self._lname2lid.keys(),
                                                                                   explicit_groups)
+        # The models set with set_self_collisions keep colliding with themselves through any mask change
+        self_colliding_links = [l for l, lid in self._lname2lid.items()
+                                if l[0] in self._self_collision_models and lid < self._nbody]
         geom_contype, geom_conaffinity, body_contype, body_conaffinity, self._linkgroup_to_id = \
-            compute_collision_masks(self._mj_model, self._lname2lid, link_group_collisions, explicit_groups)
+            compute_collision_masks(self._mj_model, self._lname2lid, link_group_collisions, explicit_groups,
+                                    self_colliding_links=self_colliding_links)
         return geom_contype, geom_conaffinity, body_contype, body_conaffinity
-    
+
+    @override
+    def set_self_collisions(self, models : Sequence[str],
+                            excluded_link_pairs : Sequence[tuple[tuple[str,str], tuple[str,str]]] = ()):
+        if self._scenario_built:
+            raise RuntimeError("Self collisions cannot be changed after build_scenario has been called.")
+        self._self_collision_models = list(models)
+        self._self_collision_excluded_pairs = [(tuple(a), tuple(b)) for a, b in excluded_link_pairs]
+
     @override
     def set_body_collisions(self,   link_group_collisions : list[tuple[tuple[str,str], list[tuple[str,str]]]],
                                     explicit_groups : list[tuple[tuple[str,str],...]] = []):
@@ -2353,10 +2382,13 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
     def get_collision_pair_ids(self, collision_pairs: Sequence[tuple[tuple[str,str], tuple[str,str]]]) -> th.Tensor:
         indices = []
         for pair in collision_pairs:
-            body_a = self._lname2lid[pair[0]]
-            body_b = self._lname2lid[pair[1]]
-            # Try both directions
-            idx = self._monitored_collision_pair_to_idx.get((body_a, body_b))
+            if _is_self_collision_pair(pair):
+                idx = self._monitored_self_collision_to_idx.get(pair[0])
+            else:
+                body_a = self._lname2lid[pair[0]]
+                body_b = self._lname2lid[pair[1]]
+                # Try both directions
+                idx = self._monitored_collision_pair_to_idx.get((body_a, body_b))
             if idx is None:
                 raise KeyError(f"Collision pair {pair} is not in monitored collision pairs")
             indices.append(idx)
