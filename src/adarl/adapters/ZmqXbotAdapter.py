@@ -73,6 +73,9 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         """
         Parameters
         ----------
+        walltime_factor : float
+            Must be 1: env time is the XBot2 server's clock as pyxbot estimates it (simulation time on a simulated
+            robot), so it already runs at the server's rate.
         camzmq_url : str | None
             Metadata endpoint of a camzmq publisher (e.g. "tcp://robot-pc:5700"), to get camera images through
             get_camera_images(). None for no cameras.
@@ -92,7 +95,11 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         max_state_age_sec : float
             get_state() raises if the latest state is older than this.
         """
+        if walltime_factor != 1.0:
+            raise ValueError(f"ZmqXbotAdapter follows the XBot2 server's clock, walltime_factor must be 1, got {walltime_factor}")
         super().__init__(stepLength_sec, walltime_factor=walltime_factor)
+        self._startup_server_time : float | None = None
+        """The XBot2 server's clock at startup(), from which env time is counted."""
         self._is_floating_base = is_floating_base
         self._model_name = model_name
         self._reference_frame = reference_frame
@@ -177,8 +184,6 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         super().set_monitored_joints(jointsToObserve)
 
     def startup(self):
-        super().startup()
-
         self._xbot_zmq_client.start()
         detected_joint_names = self._xbot_zmq_client.get_joint_names()
         self._joints_num = len(detected_joint_names)
@@ -190,18 +195,20 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         self._robot_helper = Robot(robot_description_string=self._robot_urdf)
 
         self._xbot_zmq_client.sense(blocking=True, timeout_s=60.0) # get initial state and update model
+        self._startup_server_time = self._server_time()
+        super().startup() # after the first state: it reads env time, which follows the server's clock
 
         if self._lock_continuous_joints:
             self._setup_continuous_joint_locks()
 
         self._jimpedance_controlled_joints_jids = np.array([self._xbotjname_to_jid[jn] for model_name,jn in self._jimpedance_controlled_joints])
         if self._camzmq_url is not None and self._cameras is None:
-            # Env time is the server's clock, simulation time on a simulated robot: the ages are scaled by its rate
+            # The frames' source capture times are in the server's clock (simulation time on a simulated robot)
             self._cameras = CamZmqCameras(self._camzmq_url, out_th_device=self._torch_device,
                                           env_time=self.getEnvTimeFromStartup,
                                           camera_names=self._camzmq_camera_names,
                                           max_frame_age_sec=self._max_frame_age_sec,
-                                          server_rate=self._xbot_zmq_client.get_server_rate)
+                                          source_time_to_env_time=self._server_to_env_time)
         if self._simpleposes_url is not None and self._links is None:
             self._links = SimplePosesLinks(self._simpleposes_url, out_th_device=self._torch_device,
                                            link_names=self._simpleposes_link_names,
@@ -480,6 +487,24 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         # ggLog.info(f"XbotAdapter.run()")
         self._apply_controls()
         self._xbot_zmq_client.sleep_server_time(duration_sec)
+
+    def _server_time(self) -> float:
+        """pyxbot's estimate of the XBot2 server's clock now."""
+        t = self._xbot_zmq_client.get_server_time()
+        if t is None:
+            raise RuntimeError("no state received from XBot2 yet: the server's clock is unknown")
+        return t
+
+    def _server_to_env_time(self, t_server : float) -> float:
+        """A time in the XBot2 server's clock, in env time."""
+        if self._startup_server_time is None:
+            raise RuntimeError("env time starts at startup(), which has not been called")
+        return t_server - self._startup_server_time
+
+    @override
+    def getEnvTimeFromStartup(self) -> float:
+        """The XBot2 server's clock (simulation time on a simulated robot) since startup(), as pyxbot estimates it."""
+        return self._server_to_env_time(self._server_time())
 
     @override
     def initialize_for_step(self):

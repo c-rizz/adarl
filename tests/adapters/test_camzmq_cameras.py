@@ -69,6 +69,22 @@ def test_images_match_the_simulation_contract(publisher):
         cams.close()
 
 
+def test_times_from_the_source_clock(publisher):
+    """With source_time_to_env_time, a frame's time is its source capture time mapped to env time, here for an env
+    time that runs at half the speed of the source's clock, as a simulation at half real time would."""
+    def to_env(t : float) -> float:
+        return 0.5*(t - T0)
+    cams = _cameras(publisher(), source_time_to_env_time=to_env)
+    try:
+        r = cams.get_camera_images(["head_camera"], rgb=False, depth=True)
+        frame = cams._sub.latest("head").frame
+        assert r.times[0, 0].item() == pytest.approx(to_env(frame.t_src_capture), abs=1e-3)
+        age = to_env(time.monotonic()) - r.times[0, 0].item()
+        assert 0 <= age < 0.05, age
+    finally:
+        cams.close()
+
+
 def test_gray_frames_become_three_equal_channels(publisher):
     cams = _cameras(publisher(rgb="gray"))
     try:

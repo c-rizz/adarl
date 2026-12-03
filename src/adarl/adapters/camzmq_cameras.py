@@ -34,7 +34,7 @@ class CamZmqCameras:
                  max_frame_age_sec : float = 0.25,
                  first_frame_timeout_sec : float = 5.0,
                  request_timeout_sec : float = 5.0,
-                 server_rate : Callable[[], float] | None = None):
+                 source_time_to_env_time : Callable[[float], float] | None = None):
         """
         Parameters
         ----------
@@ -43,8 +43,7 @@ class CamZmqCameras:
         out_th_device : th.device
             Default device of the returned tensors.
         env_time : Callable[[], float]
-            The adapter's current env time, which advances server_rate() seconds per second of this machine's
-            monotonic clock: frame times are env_time() minus the age.
+            The adapter's current env time.
         camera_names : dict[str, str] | None
             Maps the camera names the environment uses to the names they are published with. Unmapped names are used
             as they are.
@@ -52,10 +51,11 @@ class CamZmqCameras:
             get_camera_images() raises if the latest frame is older than this, in env time seconds.
         first_frame_timeout_sec : float
             How long get_camera_images() waits for a camera's first frame, in seconds of the monotonic clock.
-        server_rate : Callable[[], float] | None
-            The current rate of env time, in env time seconds per second of the monotonic clock: the real-time factor
-            of a simulation whose time env time follows. The frame ages, measured on the monotonic clock, are scaled
-            by it. None for a rate of 1 (env time runs at real-time speed).
+        source_time_to_env_time : Callable[[float], float] | None
+            Maps a frame's capture time as its source stamped it (t_src_capture: simulation time for a simulated
+            camera) to env time, for an env time that follows the source's clock: the frame times are then exact. None
+            for an env time that runs at the speed of this machine's monotonic clock: frame times are env_time() minus
+            the frame's wall-clock age.
         """
         try:
             import camzmq
@@ -63,7 +63,7 @@ class CamZmqCameras:
             raise ImportError("camera images over ZMQ need the camzmq package (pip install -e camzmq)") from e
         self._out_th_device = out_th_device
         self._env_time = env_time
-        self._server_rate = server_rate if server_rate is not None else (lambda: 1.0)
+        self._source_time_to_env_time = source_time_to_env_time
         self._camera_names = dict(camera_names or {})
         self._max_frame_age_sec = max_frame_age_sec
         self._first_frame_timeout_sec = first_frame_timeout_sec
@@ -107,12 +107,15 @@ class CamZmqCameras:
             if received is None:
                 raise TimeoutError(f"no frame from camera {camera!r} within {self._first_frame_timeout_sec}s")
             frame = received.frame
-            # In env time: a simulation slower than real time publishes its frames further apart on the monotonic clock
-            age = self._sub.age(remote, frame)*self._server_rate()
+            if self._source_time_to_env_time is not None:
+                frame_time = self._source_time_to_env_time(frame.t_src_capture)
+            else:
+                frame_time = env_now - self._sub.age_wall(remote, frame)
+            age = env_now - frame_time
             if age > self._max_frame_age_sec:
                 raise RuntimeError(f"the latest frame of camera {camera!r} is {age*1000:.0f} ms old "
                                    f"(max_frame_age_sec={self._max_frame_age_sec}): is its publisher still running?")
-            times[:, i] = env_now - age
+            times[:, i] = frame_time
             if rgb:
                 img = frame.rgb if frame.rgb.shape[2] == 3 else np.repeat(frame.rgb, 3, axis=2) # gray -> 3 equal channels
                 rgb_imgs.append(self._to_output(img, rows, selected, out_rgb[i] if out_rgb is not None else None, device))
