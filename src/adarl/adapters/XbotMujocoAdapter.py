@@ -580,7 +580,7 @@ class XbotMujocoAdapter(BaseVecSimulationAdapter, BaseVecJointImpedanceAdapter):
     @override
     def getJointsState(self, requestedJoints : Sequence[tuple[str, str]] | None = None) -> th.Tensor:
         """Position, velocity and effort of the joints as the bridge sends them to xbot2: the velocity with the
-        bridge's feedback noise, the effort being MuJoCo's qfrc_smooth."""
+        bridge's feedback noise, the effort being the actuator force (MuJoCo's qfrc_actuator)."""
         self._ensure_built()
         if requestedJoints is None:
             requestedJoints = self._monitored_joints

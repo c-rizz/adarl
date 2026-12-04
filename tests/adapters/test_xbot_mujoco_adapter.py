@@ -148,7 +148,7 @@ def test_commands_drive_the_bridge_as_xbot2_would(sources):
         assert adapter._sims[0].data.qvel.tolist() == reference.data.qvel.tolist()
         state = adapter.getJointsState()
         assert state[0, 0, 0].item() == pytest.approx(reference.data.joint("hinge").qpos[0], abs=1e-6)
-        assert state[0, 0, 2].item() == pytest.approx(reference.data.qfrc_smooth[0], abs=1e-4)
+        assert state[0, 0, 2].item() == pytest.approx(reference.data.qfrc_actuator[0], abs=1e-4)
     finally:
         reference.close()
         adapter.destroy_scenario()
