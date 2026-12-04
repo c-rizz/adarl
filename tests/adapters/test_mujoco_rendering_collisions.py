@@ -82,6 +82,44 @@ BALL = """<mujoco>
 </mujoco>"""
 
 
+def test_set_body_collisions_after_self_collisions():
+    """With self collisions, build_scenario leaves the links outside the self-colliding models without collisions:
+    set_body_collisions still gives them the ones it is asked for."""
+    from adarl.adapters.MujocoAdapter import MujocoAdapter
+    adapter = MujocoAdapter(vec_size=1, log_folder=_log_folder(), step_length_sec=0.5)
+    adapter.set_self_collisions(["ball"])
+    adapter.build_scenario([ModelSpawnDef(name="ball", definition_string=BALL, format="mjcf", pose=None, kwargs={})],
+                           add_ground=True)
+    try:
+        adapter.set_body_collisions([(("ball", "ball"), [("ground", "ground_link")]),
+                                     ("ground", [("ball", "ball")])])
+        adapter.startup()
+        adapter.set_monitored_links([("ball", "ball")])
+        for _ in range(4):
+            adapter.step()
+        assert adapter.getLinksState()[0, 0, 2].item() == pytest.approx(0.1, abs=0.02) # resting on the ground
+    finally:
+        adapter.destroy_scenario()
+
+
+def test_image_times_on_the_startup_clock():
+    """The images are stamped with getEnvTimeFromStartup's time, which goes on through resetWorld."""
+    from adarl.adapters.MujocoAdapter import MujocoAdapter
+    adapter = MujocoAdapter(vec_size=1, log_folder=_log_folder(), step_length_sec=0.5)
+    adapter._add_sky = False
+    adapter.build_scenario([ModelSpawnDef(name="scene", definition_string=SCENE, format="mjcf", pose=None, kwargs={})])
+    try:
+        adapter.startup()
+        adapter.step()
+        adapter.resetWorld()
+        adapter.step()
+        times = adapter.get_camera_images(["down"], rgb=True).times
+        assert times.tolist() == [[pytest.approx(1.0)]]
+        assert times[0, 0].item() == pytest.approx(adapter.getEnvTimeFromStartup()[0].item())
+    finally:
+        adapter.destroy_scenario()
+
+
 @pytest.mark.parametrize("ball_hits_ground", [True, False])
 def test_build_scenario_collisions(ball_hits_ground):
     from adarl.adapters.MujocoAdapter import MujocoAdapter

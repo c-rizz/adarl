@@ -437,6 +437,8 @@ class EnvRunnerRecorderWrapper(EnvRunnerWrapper[ObsType]):
             tot_ep_reward = self._ep_rewards[self._env_idx].sum()
             fname = f"ep_{run_id}_{ep_count:09d}_{step_count:010d}_{tot_ep_reward:09.9g}_{self._saved_eps_count}"
             self._saveLastEpisode(f"{self._outFolder}/{fname}")
+            # close() runs again from __del__, after an explicit close: the episode must not be saved twice
+            self._last_saved_ep = ep_count
         return self._runner.close()
 
     # def setSaveAllEpisodes(self, enable : bool, disable_after_one_episode : bool = False):

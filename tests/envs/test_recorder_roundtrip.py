@@ -99,6 +99,23 @@ def test_record_step_snapshots_what_it_is_given(tmp_path):
     runner.close()
 
 
+def test_close_twice_saves_the_last_episode_once(tmp_path, _session_run_info):
+    """close() saves the episode in progress; called again, as __del__ does after an explicit close, it must not
+    save it a second time."""
+    env = CounterVecEnv(num_envs=2, max_ep_steps=th.full((2,), EP_STEPS, dtype=th.long))
+    runner = EnvRunner(env, quiet=True, autoreset=True)
+    recorder = EnvRunnerRecorderWrapper(runner=runner, fps=10.0, outFolder=str(tmp_path),
+                                        env_index=0, record_video=False, use_global_ep_count=False,
+                                        saveFrequency_ep=1, vec_obs_keys=["count"])
+    recorder.reset()
+    for _ in range(EP_STEPS - 2): # the episode is still in progress
+        recorder.step(th.zeros((2, 1), dtype=th.float32))
+    recorder.close()
+    recorder.close()
+    saved = glob.glob(os.path.join(str(tmp_path), "*_info.hdf5.h5zip"))
+    assert len(saved) == 1, f"expected the episode saved once, got {saved}"
+
+
 def test_recorded_info_is_a_snapshot_not_a_live_view(tmp_path, _session_run_info):
     env = InPlaceInfoVecEnv(num_envs=2, max_ep_steps=th.full((2,), EP_STEPS, dtype=th.long))
     runner = EnvRunner(env, quiet=True, autoreset=True)

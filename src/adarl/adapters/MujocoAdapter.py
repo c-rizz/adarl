@@ -270,6 +270,9 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
 
         self._renderer_cache.clear()
         self._build_name_maps()
+        # The masks the model is built with, which all collision masks are computed from (see _apply_collision_masks)
+        self._built_collision_masks = (self._mj_model.geom_contype.copy(), self._mj_model.geom_conaffinity.copy(),
+                                       self._mj_model.body_contype.copy(), self._mj_model.body_conaffinity.copy())
         if default_link_group_collisions is not None or len(self._self_collision_models) > 0:
             # As MjxAdapter: each link collides only with the links it is given, the others with nothing
             self._apply_collision_masks(default_link_group_collisions or [])
@@ -636,7 +639,8 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                     depth_imgs.append(out_depth[i].copy_(depth_img))
                 else:
                     depth_imgs.append(depth_img.to(out_th_device))
-        times = th.as_tensor(self._b_time[out_envs], device=out_th_device, dtype=self._out_th_float_dtype
+        # On getEnvTimeFromStartup's clock: MuJoCo's time restarts from 0 at each resetWorld
+        times = th.as_tensor(self._time_since_startup[out_envs], device=out_th_device, dtype=self._out_th_float_dtype
                              ).unsqueeze(1).expand(num_out, len(requestedCameras)).contiguous()
         return Renderings(rgb=rgb_imgs, depth=depth_imgs, times=times)
 
@@ -1016,6 +1020,13 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
 
     def _apply_collision_masks(self, link_group_collisions: list[tuple[tuple[str, str], list[tuple[str, str]]]],
                                explicit_groups: list[tuple[tuple[str, str], ...]] = []):
+        # From the masks the model was built with: once masks are applied, the geoms of the links they leave without
+        # collisions have both masks 0, as visual geoms, which _compute_collision_masks would keep without collisions
+        built_geom_contype, built_geom_conaffinity, built_body_contype, built_body_conaffinity = self._built_collision_masks
+        self._mj_model.geom_contype[:] = built_geom_contype
+        self._mj_model.geom_conaffinity[:] = built_geom_conaffinity
+        self._mj_model.body_contype[:] = built_body_contype
+        self._mj_model.body_conaffinity[:] = built_body_conaffinity
         geom_contype, geom_conaffinity, body_contype, body_conaffinity = self._compute_collision_masks(link_group_collisions, explicit_groups)
         self._mj_model.geom_contype[:] = geom_contype
         self._mj_model.geom_conaffinity[:] = geom_conaffinity
