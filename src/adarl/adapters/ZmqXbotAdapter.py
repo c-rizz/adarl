@@ -179,7 +179,9 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         return thtens(arr, device=self._torch_device)
 
     @override
-    def set_monitored_joints(self, jointsToObserve: Sequence[Tuple[str, str]]):
+    def set_monitored_joints(self, jointsToObserve: Sequence[Tuple[str, str]],
+                                   delays : Mapping[Tuple[str, str], str | None] | None = None):
+        self._require_no_delays(delays)
         self._xbot_joints_to_monitor = jointsToObserve # keep empty the normal jointsToObserve and use this instead
         super().set_monitored_joints(jointsToObserve)
 

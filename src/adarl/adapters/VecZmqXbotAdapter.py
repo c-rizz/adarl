@@ -7,7 +7,7 @@ from adarl.adapters.BaseVecJointPositionAdapter import BaseVecJointPositionAdapt
 from adarl.adapters.ZmqXbotAdapter import ZmqXbotAdapter
 from adarl.adapters.ZmqXbotMujocoAdapter import ZmqXbotMujocoAdapter
 from adarl.adapters.BaseVecAdapter import Renderings
-from typing import Sequence, Any, Optional
+from typing import Sequence, Any, Optional, Mapping
 import adarl.utils.dbg.ggLog as ggLog
 import torch as th
 
@@ -32,7 +32,9 @@ class VecZmqXbotAdapter(BaseVecJointImpedanceAdapter, BaseVecJointPositionAdapte
                                  out_th_device : th.device | None = None,
                                  out_rgb : list[th.Tensor] | None = None,
                                  out_depth : list[th.Tensor] | None = None,
-                                 use_fixed_shapes : bool = False) -> Renderings:
+                                 use_fixed_shapes : bool = False,
+                                 use_delayed : bool = False) -> Renderings:
+        self._require_no_use_delayed(use_delayed)
         # The sub adapter's images already have the leading vec dimension of size 1
         return self._sub_adapter.get_camera_images(requestedCameras, rgb=rgb, depth=depth, vec_mask=vec_mask,
                                                    out_th_device=out_th_device if out_th_device is not None else self._out_th_device,
@@ -56,7 +58,8 @@ class VecZmqXbotAdapter(BaseVecJointImpedanceAdapter, BaseVecJointPositionAdapte
         return imgs, times
         
     @override
-    def getJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None) -> th.Tensor:
+    def getJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None, use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         if requestedJoints is None:
             requestedJoints = self.sub_adapter()._monitored_joints
         jstate_pve = self._sub_adapter.getJointsState(requestedJoints)
@@ -64,7 +67,7 @@ class VecZmqXbotAdapter(BaseVecJointImpedanceAdapter, BaseVecJointPositionAdapte
 
 
     @override
-    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None, use_delayed : bool = False) -> th.Tensor:
         raise NotImplementedError()
         if requestedJoints is None:
             requestedJoints = self.sub_adapter()._monitored_joints
@@ -86,7 +89,9 @@ class VecZmqXbotAdapter(BaseVecJointImpedanceAdapter, BaseVecJointPositionAdapte
         raise NotImplementedError()
     
     @override
-    def getLinksState(self, requestedLinks : Sequence[tuple[str,str]] | None, use_com_pose : bool = False, reference_frame : str = "world") -> th.Tensor:
+    def getLinksState(self, requestedLinks : Sequence[tuple[str,str]] | None, use_com_pose : bool = False, reference_frame : str = "world",
+                      use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         if requestedLinks is None:
             requestedLinks = self.sub_adapter()._monitored_links
         ls = self._sub_adapter.getLinksState(requestedLinks, use_com_pose=use_com_pose, reference_frame=reference_frame)
@@ -98,7 +103,9 @@ class VecZmqXbotAdapter(BaseVecJointImpedanceAdapter, BaseVecJointPositionAdapte
         return r
 
     @override
-    def getLinksPose(self, requestedLinks : Sequence[tuple[str,str]] | None = None, use_com_pose : bool = False, reference_frame : str = "world") -> th.Tensor:
+    def getLinksPose(self, requestedLinks : Sequence[tuple[str,str]] | None = None, use_com_pose : bool = False, reference_frame : str = "world",
+                     use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         if requestedLinks is None:
             requestedLinks = self.sub_adapter()._monitored_links
         if len(requestedLinks) == 0:
@@ -163,17 +170,23 @@ class VecZmqXbotAdapter(BaseVecJointImpedanceAdapter, BaseVecJointPositionAdapte
     
 
     @override
-    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]]):
+    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]],
+                                   delays : Mapping[tuple[str, str], str | None] | None = None):
+        self._require_no_delays(delays)
         self._monitored_joints = jointsToObserve
         return self._sub_adapter.set_monitored_joints(jointsToObserve)
     
     @override
-    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]]):
+    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]],
+                                  delays : Mapping[tuple[str, str], str | None] | None = None):
+        self._require_no_delays(delays)
         self._monitored_links = linksToObserve
         return self._sub_adapter.set_monitored_links(linksToObserve)
     
     @override
-    def set_monitored_cameras(self, camera_names: Sequence[str]):
+    def set_monitored_cameras(self, camera_names: Sequence[str],
+                                    delays : Mapping[str, str | None] | None = None):
+        self._require_no_delays(delays)
         self._monitored_cameras = camera_names
         return self._sub_adapter.set_monitored_cameras(camera_names)
     

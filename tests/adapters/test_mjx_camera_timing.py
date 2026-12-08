@@ -1,8 +1,8 @@
-"""Camera timing in MjxAdapter (set_camera_timing): frames captured at a frame rate and returned once their latency
-has passed, as from a real camera.
+"""Cameras with a delay in MjxAdapter (define_delay, set_monitored_cameras): frames captured at a frame rate and
+returned, with use_delayed, once their latency has passed, as from a real camera.
 
 Five cameras with the same pose look down at a bar spinning about z, at a different rate in each env. "live" has no
-timing. The scene is advanced one substep at a time and the live image of every substep is kept, so each frame a timed
+delay, each of the others is on a delay stream of its own, named as the camera. The scene is advanced one substep at a time and the live image of every substep is kept, so each frame a timed
 camera returns can be checked against the live image of the substep its Renderings.times reports.
 
 Two more cameras ride on the bar, one of them timed, and see a mark on the ground turn: they check the frames of a
@@ -61,7 +61,7 @@ def _bar_state(angle : th.Tensor, spin : th.Tensor) -> th.Tensor:
 
 def _render(adapter, cams) -> dict[str, tuple[th.Tensor, th.Tensor]]:
     """Image and capture substep of each env, per camera."""
-    r = adapter.get_camera_images([cams[c] for c in CAMERAS], rgb=True)
+    r = adapter.get_camera_images([cams[c] for c in CAMERAS], rgb=True, use_delayed=True)
     return {c : (r.rgb[i].clone(), th.round(r.times[:, i].double()/DT).long().cpu()) for i, c in enumerate(CAMERAS)}
 
 
@@ -88,16 +88,17 @@ def timed_cameras():
         adapter.build_scenario([ModelSpawnDef(name="scene", definition_string=SCENE_MJCF,
                                               format="mjcf", pose=None, kwargs={})])
         cams = {c.split("#")[-1] : c for c in adapter.get_detected_cameras()}
-        adapter.set_monitored_cameras([cams[c] for c in CAMERAS+BAR_CAMERAS])
+        adapter.set_monitored_cameras([cams[c] for c in CAMERAS+BAR_CAMERAS],
+                                      delays={cams[c] : c for c in TIMED_CAMERAS+("bar_timed",)})
         random_latency = ("uniform", (0.0, RANDOM_MAX_LATENCY*DT))
-        adapter.set_camera_timing(cams["fixed"], fps=1/(FIXED_PERIOD*DT), latency=FIXED_LATENCY*DT)
-        adapter.set_camera_timing(cams["in_order"], fps=1/(RANDOM_PERIOD*DT), latency=random_latency, in_order=True, seed=1)
-        adapter.set_camera_timing(cams["overtaking"], fps=1/(RANDOM_PERIOD*DT), latency=random_latency, in_order=False, seed=2)
-        adapter.set_camera_timing(cams["offset"], fps=1/(OFFSET_PERIOD*DT),
-                                  latency=("normal", (0.0, OFFSET_JITTER_STD*DT, OFFSET_JITTER_CLAMP)),
-                                  latency_offset=("uniform", (OFFSET_RANGE[0]*DT, OFFSET_RANGE[1]*DT)),
-                                  in_order=False, seed=3)
-        adapter.set_camera_timing(cams["bar_timed"], fps=1/(FIXED_PERIOD*DT), latency=FIXED_LATENCY*DT)
+        adapter.define_delay("fixed", fps=1/(FIXED_PERIOD*DT), latency=FIXED_LATENCY*DT)
+        adapter.define_delay("in_order", fps=1/(RANDOM_PERIOD*DT), latency=random_latency, in_order=True, seed=1)
+        adapter.define_delay("overtaking", fps=1/(RANDOM_PERIOD*DT), latency=random_latency, in_order=False, seed=2)
+        adapter.define_delay("offset", fps=1/(OFFSET_PERIOD*DT),
+                             latency=("normal", (0.0, OFFSET_JITTER_STD*DT, OFFSET_JITTER_CLAMP)),
+                             latency_offset=("uniform", (OFFSET_RANGE[0]*DT, OFFSET_RANGE[1]*DT)),
+                             in_order=False, seed=3)
+        adapter.define_delay("bar_timed", fps=1/(FIXED_PERIOD*DT), latency=FIXED_LATENCY*DT)
         adapter.startup()
         bar = next(link for link in adapter.get_detected_links() if link[1] == "bar")
         adapter.setLinksStateDirect([bar], _bar_state(th.zeros(VEC_SIZE), th.tensor(SPIN_RATES)))
@@ -166,7 +167,7 @@ def test_arrival_order(timed_cameras, recording):
     for _ in range(60):
         adapter.run(DT)
         for camera in ("in_order", "overtaking"):
-            frames = adapter._camera_frames[cams[camera]]
+            frames = adapter._delay_frames[camera]
             captures = np.asarray(frames.capture_substep)
             arrivals = np.asarray(frames.available_substep)
             for env in range(VEC_SIZE):
@@ -180,9 +181,9 @@ def test_arrival_order(timed_cameras, recording):
     assert overtaken > 0, "no frame ever overtook another one"
 
 
-def test_reset_camera_frames(timed_cameras, recording):
-    """Setting a state keeps the frames, reset_camera_frames drops them: the reset state is then a frame that has
-    already arrived."""
+def test_reset_delays(timed_cameras, recording):
+    """Setting a state keeps the frames, reset_delays drops them: the reset state is then a frame that has already
+    arrived."""
     adapter, cams, bar = timed_cameras
     reset_env = 1
     mask = th.zeros(VEC_SIZE, dtype=th.bool, device="cuda")
@@ -192,23 +193,34 @@ def test_reset_camera_frames(timed_cameras, recording):
     now = int(kept["live"][1][reset_env])
     assert int(kept["fixed"][1][reset_env]) <= now - FIXED_LATENCY
 
-    adapter.reset_camera_frames(mask)
+    adapter.reset_delays(mask)
     reset = _render(adapter, cams)
     for camera in TIMED_CAMERAS:
         assert int(reset[camera][1][reset_env]) == now
         assert th.equal(reset[camera][0][reset_env], reset["live"][0][reset_env])
         for env in (0, 2):
-            assert th.equal(reset[camera][1][env], kept[camera][1][env]), "reset_camera_frames changed an env it was not given"
+            assert th.equal(reset[camera][1][env], kept[camera][1][env]), "reset_delays changed an env it was not given"
 
     adapter.run(DT)
     after = _render(adapter, cams)
     assert int(after["fixed"][1][reset_env]) == now, "the first frame after the reset arrived before its latency"
 
 
-def test_set_camera_timing_after_startup_raises(timed_cameras):
+def test_delays_after_startup_raise(timed_cameras):
     adapter, cams, _ = timed_cameras
     with pytest.raises(RuntimeError, match="before startup"):
-        adapter.set_camera_timing(cams["live"], fps=30.0)
+        adapter.define_delay("late", fps=30.0)
+    with pytest.raises(RuntimeError, match="before startup"):
+        adapter.set_monitored_cameras([cams[c] for c in CAMERAS+BAR_CAMERAS], delays={cams["live"] : "fixed"})
+
+
+def test_current_images_without_use_delayed(timed_cameras, recording):
+    """Without use_delayed the cameras with a delay render the current state, as the others do."""
+    adapter, cams, _ = timed_cameras
+    r = adapter.get_camera_images([cams[c] for c in CAMERAS], rgb=True)
+    for i, camera in enumerate(CAMERAS):
+        assert th.equal(r.times[:, i], r.times[:, 0]), f"{camera} is not rendered at the current time"
+        assert th.equal(r.rgb[i], r.rgb[0]), f"{camera} does not show the current state"
 
 
 def test_latency_offset(timed_cameras, recording):
@@ -218,15 +230,15 @@ def test_latency_offset(timed_cameras, recording):
     jitter = OFFSET_JITTER_STD*OFFSET_JITTER_CLAMP + 0.5 + 1e-3 # the latency is rounded to whole substeps
     offsets = []
     for _ in range(2):
-        adapter.reset_camera_frames()
+        adapter.reset_delays()
         reset_substep = int(_render(adapter, cams)["live"][1][0]) # rendering applies the reset
-        offset = np.asarray(adapter._camera_frames[cams["offset"]].latency_offset)/DT
+        offset = np.asarray(adapter._delay_frames["offset"].latency_offset)/DT
         assert ((offset >= OFFSET_RANGE[0]) & (offset <= OFFSET_RANGE[1])).all(), f"offsets {offset.tolist()}"
         offsets.append(offset)
         latencies = [set() for _ in range(VEC_SIZE)]
         for _ in range(40):
             adapter.run(DT)
-            frames = adapter._camera_frames[cams["offset"]]
+            frames = adapter._delay_frames["offset"]
             captures = np.asarray(frames.capture_substep)
             arrivals = np.asarray(frames.available_substep)
             for env in range(VEC_SIZE):
@@ -241,8 +253,8 @@ def test_latency_offset(timed_cameras, recording):
 
 
 def test_original_visuals_of_the_arrived_frame(timed_cameras, recording):
-    """get_original_visuals_camera_images renders the current state, and with apply_camera_timing the newest frame
-    that has arrived, the one get_camera_images returns, from where the camera's body was at its capture."""
+    """get_original_visuals_camera_images renders the current state, and with use_delayed the newest frame that has
+    arrived, the one get_camera_images returns with use_delayed, from where the camera's body was at its capture."""
     adapter, cams, bar = timed_cameras
     live, timed = cams["bar_live"], cams["bar_timed"]
     def on_envs(values : list[float], *shape : int) -> th.Tensor:
@@ -255,10 +267,10 @@ def test_original_visuals_of_the_arrived_frame(timed_cameras, recording):
         adapter.run(DT)
         current = adapter.get_original_visuals_camera_images([live, timed], rgb=True)
         now = int(th.round(current.times[0, 0].double()/DT))
-        assert th.equal(current.rgb[1], current.rgb[0]), "without apply_camera_timing the timed camera is not current"
+        assert th.equal(current.rgb[1], current.rgb[0]), "without use_delayed the timed camera is not current"
         originals[now] = current.rgb[0].clone()
-        altered = adapter.get_camera_images([timed], rgb=True)
-        arrived = adapter.get_original_visuals_camera_images([timed], rgb=True, apply_camera_timing=True)
+        altered = adapter.get_camera_images([timed], rgb=True, use_delayed=True)
+        arrived = adapter.get_original_visuals_camera_images([timed], rgb=True, use_delayed=True)
         assert th.equal(arrived.times, altered.times), "not the frame get_camera_images returns"
         assert not th.equal(arrived.rgb[0], altered.rgb[0]), "the visuals were not put back to the original ones"
         for env, capture in enumerate(th.round(arrived.times[:, 0].double()/DT).long().tolist()):

@@ -175,9 +175,9 @@ class BaseVecSimulationAdapter(BaseVecAdapter):
         raise NotImplementedError(f"{type(self).__name__} does not support altering the visuals")
 
     def get_original_visuals_camera_images(self, requestedCameras : list[str], rgb : bool = True, depth : bool = False,
-                                           apply_camera_timing : bool = False):
-        """Render as if alter_visuals had never been called: the current state, or with apply_camera_timing the
-        frame get_camera_images returns for the cameras with a timing (set_camera_timing). See MjxAdapter."""
+                                           use_delayed : bool = False):
+        """Render as if alter_visuals had never been called: the current state, or with use_delayed the frame
+        get_camera_images returns with use_delayed. See MjxAdapter."""
         raise NotImplementedError(f"{type(self).__name__} does not support altering the visuals")
 
     # @abstractmethod
@@ -272,24 +272,25 @@ class BaseVecSimulationAdapter(BaseVecAdapter):
         """
         raise NotImplementedError()
 
-    def set_camera_timing(self, camera_name : str,
-                                fps : float,
-                                latency : DistributionDef = 0.0,
-                                in_order : bool = True,
-                                seed : int = 0,
-                                latency_offset : DistributionDef = 0.0):
-        """Give a camera a frame rate and a latency from capture to arrival, so that get_camera_images returns, as
-        from a real camera, the newest frame that has arrived instead of the current state. The latency of a frame is
-        drawn from `latency`, plus the `latency_offset` its env drew when its frames were last reset. Adapters raise
-        if they do not support it; see the implementations for the details."""
-        raise NotImplementedError()
+    def define_delay(self, name : str,
+                           fps : float,
+                           latency : DistributionDef = 0.0,
+                           latency_offset : DistributionDef = 0.0,
+                           in_order : bool = True,
+                           seed : int = 0):
+        """Define a delay stream, which samples the joints, links and cameras assigned to it (the delays of
+        set_monitored_joints, set_monitored_links and set_monitored_cameras) at a rate of its own, each sample arriving
+        after a latency, as from a real sensor: the getters return, with use_delayed, the newest sample that has
+        arrived instead of the current state. The latency of a sample is drawn from `latency`, plus the
+        `latency_offset` its env drew when its samples were last reset. Adapters raise if they do not support it;
+        see the implementations for the details."""
+        raise NotImplementedError(f"{type(self).__name__} does not support delays")
 
     def get_camera_view_poses(self, camera_name : str, link_names : Sequence[tuple[str,str]] = (),
-                              apply_camera_timing : bool = True) -> tuple[th.Tensor, th.Tensor]:
-        """World poses of a camera and of some links, in the state the camera's images show: with
-        apply_camera_timing, for a camera with a timing (set_camera_timing), the state its newest arrived frame
-        was captured in, the current one otherwise. So that what is in an image can be told from where things
-        were when it was taken.
+                              use_delayed : bool = False) -> tuple[th.Tensor, th.Tensor]:
+        """World poses of a camera and of some links, in the state the camera's images show: with use_delayed,
+        for a camera with a delay, the state the newest arrived sample of its delay stream was captured in, the
+        current one otherwise. So that what is in an image can be told from where things were when it was taken.
 
         Returns
         -------
@@ -299,10 +300,10 @@ class BaseVecSimulationAdapter(BaseVecAdapter):
             with alter_visuals is included."""
         raise NotImplementedError(f"{type(self).__name__} does not support get_camera_view_poses")
 
-    def reset_camera_frames(self, vec_mask : th.Tensor | None = None):
-        """Drop the frames that the cameras with a timing (set_camera_timing) have captured so far, in the envs of
-        vec_mask (all if None), so that the first images of an episode show its start. Meant to be called when
-        episodes start. Without camera timings there is nothing to drop."""
+    def reset_delays(self, vec_mask : th.Tensor | None = None):
+        """Drop the samples that the delay streams (define_delay) have taken so far, in the envs of vec_mask (all if
+        None), so that the first delayed values of an episode show its start. Meant to be called when episodes start.
+        Without delay streams there is nothing to drop."""
         pass
 
     def set_monitored_collision_pairs(self, collision_pairs: Sequence[tuple[tuple[str,str], tuple[str,str]] | tuple[str,str]]):

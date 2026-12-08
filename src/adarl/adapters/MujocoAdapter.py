@@ -12,7 +12,7 @@ import mujoco.viewer
 from mujoco import batch as mujoco_batch
 import time
 
-from typing import Sequence, Any
+from typing import Sequence, Any, Mapping
 from typing_extensions import override
 
 from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter, _is_self_collision_pair
@@ -441,13 +441,15 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return list(getattr(self, "_cname2cid", {}).keys())
 
     @override
-    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]]):
-        super().set_monitored_joints(jointsToObserve)
+    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]],
+                                   delays : Mapping[tuple[str, str], str | None] | None = None):
+        super().set_monitored_joints(jointsToObserve, delays=delays)
         self._reset_step_stats(self._step_stats_len)
 
     @override
-    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]]):
-        super().set_monitored_links(linksToObserve)
+    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]],
+                                  delays : Mapping[tuple[str, str], str | None] | None = None):
+        super().set_monitored_links(linksToObserve, delays=delays)
         self._reset_step_stats(self._step_stats_len)
 
     @override
@@ -587,12 +589,14 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                                  out_th_device : th.device | None = None,
                                  out_rgb : list[th.Tensor] | None = None,
                                  out_depth : list[th.Tensor] | None = None,
-                                 use_fixed_shapes : bool = False) -> Renderings:
+                                 use_fixed_shapes : bool = False,
+                                 use_delayed : bool = False) -> Renderings:
         """Rgb and/or depth images of the cameras, both from the same scene update. Depth images are as MjxAdapter's:
         planar depth (along the optical axis) in meters, float32, 0 where nothing is hit, clamped to _MAX_DEPTH.
         The environments are rendered one after the other."""
         if not rgb and not depth:
             raise AttributeError(f"get_camera_images: at least one of rgb and depth must be requested")
+        self._require_no_use_delayed(use_delayed)
         if not self._enable_rendering:
             raise RuntimeError(f"Called get_camera_images, but rendering is not enabled")
         if out_th_device is None:
@@ -650,7 +654,8 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
             self._forward_needed = False
 
     @override
-    def getJointsState(self, requestedJoints: Sequence[tuple[str, str]] | np.ndarray | None = None) -> th.Tensor:
+    def getJointsState(self, requestedJoints: Sequence[tuple[str, str]] | np.ndarray | None = None, use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         if requestedJoints is None:
             requestedJoints = self._monitored_joints
         self._forward_if_needed()
@@ -709,7 +714,8 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return np.stack([pos, vel, applied_eff, acc, sensed_eff], axis=-1)
 
     @override
-    def getExtendedJointsState(self, requestedJoints: Sequence[tuple[str, str]] | None = None) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints: Sequence[tuple[str, str]] | None = None, use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         if requestedJoints is None:
             requestedJoints = self._monitored_joints
         if len(requestedJoints) == 0:
@@ -756,7 +762,9 @@ class MujocoAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         self._apply_torques_cmd(ids)
 
     @override
-    def getLinksState(self, requestedLinks: Sequence[tuple[str, str]] | np.ndarray | None = None, use_com_pose: bool = False, reference_frame: str = "world") -> th.Tensor:
+    def getLinksState(self, requestedLinks: Sequence[tuple[str, str]] | np.ndarray | None = None, use_com_pose: bool = False, reference_frame: str = "world",
+                      use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         self._require_world_frame(reference_frame)
         if requestedLinks is None:
             requestedLinks = self._monitored_links

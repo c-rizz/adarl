@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from adarl.adapters.MjxActuatedAdapter import MjxActuatedAdapter
 from adarl.adapters.BaseVecCartesianPositionAdapter import BaseVecCartesianPositionAdapter
-from typing import Sequence, Any
+from typing import Sequence, Any, Mapping
 from typing_extensions import override
 from adarl.utils.dbg.dbg_checks import dbg_check
 import adarl.utils.dbg.ggLog as ggLog
@@ -159,13 +159,14 @@ class Mjx2DofCartesianAdapter(MjxActuatedAdapter, BaseVecCartesianPositionAdapte
         return super().set_impedance_controlled_joints(joint_names)
 
     @override
-    def set_monitored_links(self, linksToObserve : Sequence[tuple[str,str]]):
+    def set_monitored_links(self, linksToObserve : Sequence[tuple[str,str]],
+                                  delays : Mapping[tuple[str,str], str | None] | None = None):
         # The end effector position is needed at every control chunk to check for convergence, so it
         # must always be monitored, whatever the environment asked for.
         links = list(linksToObserve)
         if self._end_effector_link not in links:
             links.append(self._end_effector_link)
-        ret = super().set_monitored_links(links)
+        ret = super().set_monitored_links(links, delays=delays)
         self._ee_mon_ids = self.get_monitored_links_ids([self._end_effector_link])
         return ret
 

@@ -110,7 +110,8 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
                                  out_th_device : th.device | None = None,
                                  out_rgb : list[th.Tensor] | None = None,
                                  out_depth : list[th.Tensor] | None = None,
-                                 use_fixed_shapes : bool = False) -> Renderings:
+                                 use_fixed_shapes : bool = False,
+                                 use_delayed : bool = False) -> Renderings:
         """Get rgb and/or depth images for the specified cameras.
 
         Replaces getRenderings(): the two modalities are returned separately, and adapters whose
@@ -134,6 +135,10 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
         use_fixed_shapes : bool
             Render all the environments and zero out the masked ones, so that the output shape does
             not depend on vec_mask.
+        use_delayed : bool
+            The cameras with a delay (see the delays of set_monitored_cameras) render the newest sample of their
+            delay stream that has arrived, and Renderings.times reports when it was captured. The other cameras
+            render the current state. Adapters without delays raise if it is set.
 
         Returns
         -------
@@ -142,6 +147,7 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
         """
         if not rgb and not depth:
             raise AttributeError(f"get_camera_images: at least one of rgb and depth must be requested")
+        self._require_no_use_delayed(use_delayed)
         # Generic fallback: one getRenderings() call per requested modality. Adapters whose renderer
         # computes rgb and depth together should override this to do it in a single pass.
         # Only the non-default arguments are forwarded, so that adapters implementing a reduced
@@ -171,13 +177,16 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
 
     @abstractmethod
     @overload
-    def getJointsState(self, requestedJoints : Sequence[Tuple[str,str]]) -> th.Tensor:
+    def getJointsState(self, requestedJoints : Sequence[Tuple[str,str]], use_delayed : bool = False) -> th.Tensor:
         """Get the state of the requested joints.
 
         Parameters
         ----------
         requestedJoints : List[Tuple[str,str]]
             Joints to tget the state of. Each element of the list represents a joint in the format [model_name, joint_name]
+        use_delayed : bool
+            The joints with a delay (see the delays of set_monitored_joints) give the newest sample of their delay
+            stream that has arrived, the others their current state. Adapters without delays raise if it is set.
 
         Returns
         -------
@@ -199,19 +208,21 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
         """
         ...
     @abstractmethod
-    def getJointsState(self, requestedJoints : Sequence[JointName] | None = None) -> th.Tensor:
+    def getJointsState(self, requestedJoints : Sequence[JointName] | None = None, use_delayed : bool = False) -> th.Tensor:
         raise NotImplementedError()
     
 
     @abstractmethod
     @overload
-    def getExtendedJointsState(self, requestedJoints : Sequence[Tuple[str,str]]) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints : Sequence[Tuple[str,str]], use_delayed : bool = False) -> th.Tensor:
         """Get the state of the requested joints.
 
         Parameters
         ----------
         requestedJoints : List[Tuple[str,str]]
             Joints to tget the state of. Each element of the list represents a joint in the format [model_name, joint_name]
+        use_delayed : bool
+            As in getJointsState.
 
         Returns
         -------
@@ -237,7 +248,7 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
         ...
 
     @abstractmethod
-    def getExtendedJointsState(self, requestedJoints : Sequence[JointName] | None = None) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints : Sequence[JointName] | None = None, use_delayed : bool = False) -> th.Tensor:
         raise NotImplementedError()
     
 
@@ -282,7 +293,8 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
 
     @abstractmethod
     @overload
-    def getLinksState(self, requestedLinks : Sequence[LinkName], use_com_pose : bool = False, reference_frame : str = "world") -> th.Tensor:
+    def getLinksState(self, requestedLinks : Sequence[LinkName], use_com_pose : bool = False, reference_frame : str = "world",
+                      use_delayed : bool = False) -> th.Tensor:
         """Get the state of the requested links.
 
         Parameters
@@ -294,6 +306,9 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
         reference_frame : str
             Frame the state is expressed in. Every adapter supports "world"; adapters raise ValueError for frames
             they cannot report in.
+        use_delayed : bool
+            The links with a delay (see the delays of set_monitored_links) give the newest sample of their delay
+            stream that has arrived, the others their current state. Adapters without delays raise if it is set.
 
         Returns
         -------
@@ -320,11 +335,14 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
         
     @abstractmethod
     @overload
-    def getLinksState(self, requestedLinks : Sequence[LinkName] | None, use_com_pose : bool = False, reference_frame : str = "world") -> th.Tensor:
+    def getLinksState(self, requestedLinks : Sequence[LinkName] | None, use_com_pose : bool = False, reference_frame : str = "world",
+                      use_delayed : bool = False) -> th.Tensor:
         raise NotImplementedError()
 
-    def getLinksPose(self, requestedLinks : Sequence[LinkName] | None = None, use_com_pose : bool = False, reference_frame : str = "world") -> th.Tensor:
-        """Get the pose of the requested links (None: the monitored links), in reference_frame (see getLinksState).
+    def getLinksPose(self, requestedLinks : Sequence[LinkName] | None = None, use_com_pose : bool = False, reference_frame : str = "world",
+                     use_delayed : bool = False) -> th.Tensor:
+        """Get the pose of the requested links (None: the monitored links), in reference_frame and with use_delayed
+        as in getLinksState.
 
         The default takes it from getLinksState(). Adapters that know link poses but not link velocities
         implement this, and leave getLinksState() raising.
@@ -334,7 +352,8 @@ class BaseVecAdapter(BaseAdapter, Generic[LinkIdSequence, JointIdSequence]):
         th.Tensor
             Tensor of shape (vec_size, len(requestedLinks), 7): position_xyz, orientation_xyzw of each link.
         """
-        return self.getLinksState(requestedLinks, use_com_pose=use_com_pose, reference_frame=reference_frame)[..., :7]
+        return self.getLinksState(requestedLinks, use_com_pose=use_com_pose, reference_frame=reference_frame,
+                                  use_delayed=use_delayed)[..., :7]
     
     def get_local_link_linear_acceleration(self, requestedLinks : Sequence[LinkName] | None) -> th.Tensor:
         """Get the acceleration of the requested links.

@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from threading import Thread, RLock
 import torch as th
 from adarl.utils.utils import JointState, LinkState, Pose, th_quat_rotate
-from typing import overload, Sequence
+from typing import overload, Sequence, Mapping
 
 JointName = Tuple[str,str]
 LinkName = Tuple[str,str]
@@ -35,39 +35,63 @@ class BaseAdapter(ABC):
         self._monitored_cameras = []
         self.__episode_start_env_time = 0
 
-    def set_monitored_joints(self, jointsToObserve : Sequence[tuple[str,str]]):
+    def set_monitored_joints(self, jointsToObserve : Sequence[tuple[str,str]],
+                                   delays : Mapping[tuple[str,str], str | None] | None = None):
         """Set which joints should be observed after each simulation step. This information allows for more efficient communication with the simulator.
 
         Parameters
         ----------
         jointsToObserve : List[Tuple[str,str]]
             List of tuples of the format (model_name, joint_name)
+        delays : Mapping[tuple[str,str], str | None] | None
+            The delay stream (see BaseVecSimulationAdapter.define_delay) that samples each of the given joints, whose
+            samples the getters return with use_delayed. None removes the delay of a joint. These assignments add
+            to those of earlier calls. Adapters without delays raise if any is given.
 
         """
+        self._require_no_delays(delays)
         self._monitored_joints = list(jointsToObserve)
 
 
-    def set_monitored_links(self, linksToObserve : Sequence[tuple[str,str]]):
+    def set_monitored_links(self, linksToObserve : Sequence[tuple[str,str]],
+                                  delays : Mapping[tuple[str,str], str | None] | None = None):
         """Set which links should be observed after each simulation step. This information allows for more efficient communication with the simulator.
 
         Parameters
         ----------
         linksToObserve : List[Tuple[str,str]]
             List of tuples of the format (model_name, link_name)
+        delays : Mapping[tuple[str,str], str | None] | None
+            The delay stream that samples each of the given links, as in set_monitored_joints.
 
         """
+        self._require_no_delays(delays)
         self._monitored_links = list(linksToObserve)
 
-    def set_monitored_cameras(self, camera_names : Sequence[str] = []):
+    def set_monitored_cameras(self, camera_names : Sequence[str] = [],
+                                    delays : Mapping[str, str | None] | None = None):
         """Set which camera should be rendered after each simulation step. This information allows for more efficient communication with the simulator.
 
         Parameters
         ----------
         camera_names : List[str]
             List of the names of the cameras
+        delays : Mapping[str, str | None] | None
+            The delay stream that samples each of the given cameras, as in set_monitored_joints.
 
         """
+        self._require_no_delays(delays)
         self._monitored_cameras = list(camera_names)
+
+    def _require_no_delays(self, delays : Mapping | None):
+        """Raise if delays are given to an adapter that does not support them."""
+        if delays:
+            raise NotImplementedError(f"{type(self).__name__} does not support delays, got {dict(delays)}")
+
+    def _require_no_use_delayed(self, use_delayed : bool):
+        """Raise if a getter of an adapter without delays is asked for delayed values."""
+        if use_delayed:
+            raise NotImplementedError(f"{type(self).__name__} does not support delays, use_delayed must be False")
 
     def get_monitored_joints(self):
         return self._monitored_joints

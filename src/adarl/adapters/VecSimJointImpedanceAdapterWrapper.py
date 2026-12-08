@@ -6,7 +6,7 @@ from adarl.adapters.BaseVecJointImpedanceAdapter import BaseVecJointImpedanceAda
 from adarl.adapters.BaseJointImpedanceAdapter import BaseJointImpedanceAdapter
 from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter
 from adarl.adapters.BaseSimulationAdapter import BaseSimulationAdapter
-from typing import Sequence, Any
+from typing import Sequence, Any, Mapping
 from adarl.utils.utils import Pose, build_pose, JointState, LinkState
 import torch as th
 
@@ -47,7 +47,8 @@ class VecSimJointImpedanceAdapterWrapper(BaseVecSimulationAdapter, BaseVecJointI
         return imgs, times
         
     @override
-    def getJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None) -> th.Tensor:
+    def getJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None, use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         vjstates = []
         for a in self._sub_adapters:
             if requestedJoints is None:
@@ -62,7 +63,7 @@ class VecSimJointImpedanceAdapterWrapper(BaseVecSimulationAdapter, BaseVecJointI
 
 
     @override
-    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str,str]] | None = None, use_delayed : bool = False) -> th.Tensor:
         raise NotImplementedError()
     
     @override
@@ -71,7 +72,9 @@ class VecSimJointImpedanceAdapterWrapper(BaseVecSimulationAdapter, BaseVecJointI
         return th.stack(vstats, dim=0)
         
     @override
-    def getLinksState(self, requestedLinks : Sequence[tuple[str,str]] | None, use_com_pose : bool = False, reference_frame : str = "world") -> th.Tensor:
+    def getLinksState(self, requestedLinks : Sequence[tuple[str,str]] | None, use_com_pose : bool = False, reference_frame : str = "world",
+                      use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         vr = []
         for a in self._sub_adapters:
             if requestedLinks is None:
@@ -185,17 +188,23 @@ class VecSimJointImpedanceAdapterWrapper(BaseVecSimulationAdapter, BaseVecJointI
     
 
     @override
-    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]]):
+    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]],
+                                   delays : Mapping[tuple[str, str], str | None] | None = None):
+        self._require_no_delays(delays)
         for a in self._sub_adapters:
             a.set_monitored_joints(jointsToObserve)
     
     @override
-    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]]):
+    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]],
+                                  delays : Mapping[tuple[str, str], str | None] | None = None):
+        self._require_no_delays(delays)
         for a in self._sub_adapters:
             a.set_monitored_links(linksToObserve)
     
     @override
-    def set_monitored_cameras(self, camera_names: Sequence[tuple[str, str]]):
+    def set_monitored_cameras(self, camera_names: Sequence[tuple[str, str]],
+                                    delays : Mapping[str, str | None] | None = None):
+        self._require_no_delays(delays)
         for a in self._sub_adapters:
             a.set_monitored_cameras(camera_names)
     

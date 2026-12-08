@@ -698,8 +698,8 @@ def _sample_latency_sec(key : jnp.ndarray, shape : tuple[int, ...], distr_type :
 
 
 @dataclass(frozen=True)
-class CameraTiming:
-    """When a camera captures its frames and how long they take to arrive, see MjxAdapter.set_camera_timing."""
+class DelayTiming:
+    """When a delay stream samples its elements and how long its samples take to arrive, see MjxAdapter.define_delay."""
     period_substeps : int
     latency_type : Literal["constant", "uniform", "loguniform", "normal"]
     latency_params : tuple[float, ...] # for normal: (mean, std, clamp_width)
@@ -711,13 +711,13 @@ class CameraTiming:
 
     @property
     def slots(self) -> int:
-        """The most frames an env has to keep: those that have not arrived yet, plus the newest one that has.
-        A frame arrives at most max_latency_substeps after its capture, also when frames are kept in order, so at
+        """The most samples an env has to keep: those that have not arrived yet, plus the newest one that has.
+        A sample arrives at most max_latency_substeps after its capture, also when samples are kept in order, so at
         most ceil(max_latency_substeps/period_substeps) of them have not arrived yet."""
         return -(-self.max_latency_substeps//self.period_substeps) + 1
 
     def sample_latency_offset(self, key : jnp.ndarray, shape : tuple[int, ...]) -> jnp.ndarray:
-        """The seconds an env adds to the latency of each of its frames, drawn when its frames are reset."""
+        """The seconds an env adds to the latency of each of its samples, drawn when its samples are reset."""
         return _sample_latency_sec(key, shape, self.latency_offset_type, self.latency_offset_params)
 
     def sample_latency_substeps(self, key : jnp.ndarray, shape : tuple[int, ...], sim_step_dt : float,
@@ -728,17 +728,33 @@ class CameraTiming:
         return jnp.clip(jnp.round(latency/sim_step_dt), 0, self.max_latency_substeps).astype(jnp.int32)
 
 
+@dataclass(frozen=True)
+class DelayMembers:
+    """The elements a delay stream samples, resolved to simulation indexes when startup allocates its samples."""
+    joints : tuple[tuple[str,str], ...]
+    links : tuple[tuple[str,str], ...] # the bodies first, then the sites, as DelayFrames.link_state keeps them
+    cameras : tuple[str, ...]
+    qpadr : jnp.ndarray # (joints,) int32
+    qvadr : jnp.ndarray # (joints,) int32
+    body_ids : jnp.ndarray # int32, the mujoco body ids of the links that are bodies
+    site_ids : jnp.ndarray # int32, the mujoco site ids of the links that are sites
+    render_paths : tuple[str, ...] # the mjx.Data fields the cameras are rendered from, none without cameras
+
+
 @jax.tree_util.register_dataclass
 @dataclass
-class CameraFrames:
-    """The frames of a camera with a timing, in a ring of slots per env. A frame is the render state at its capture."""
-    render_fields : dict[str, jnp.ndarray] # mjx.Data path -> (slots, vec_size, ...)
+class DelayFrames:
+    """The samples of a delay stream, in a ring of slots per env. A sample is what the elements of the stream were at
+    its capture: the render state for its cameras, the state of its joints and links."""
+    render_fields : dict[str, jnp.ndarray] # mjx.Data path -> (slots, vec_size, ...), empty without cameras
+    joint_state_pveae : jnp.ndarray # (slots, vec_size, joints, 5), ordered as DelayMembers.joints
+    link_state : jnp.ndarray # (slots, vec_size, links, 13), world frame, ordered as DelayMembers.links
     capture_substep : jnp.ndarray # (slots, vec_size) int32
-    available_substep : jnp.ndarray # (slots, vec_size) int32, the substep the frame arrives at, _NEVER_SUBSTEP if empty
-    next_slot : jnp.ndarray # (vec_size,) int32, the slot the next capture overwrites, which holds the oldest frame
+    available_substep : jnp.ndarray # (slots, vec_size) int32, the substep the sample arrives at, _NEVER_SUBSTEP if empty
+    next_slot : jnp.ndarray # (vec_size,) int32, the slot the next capture overwrites, which holds the oldest sample
     next_capture_substep : jnp.ndarray # (vec_size,) int32
-    last_available_substep : jnp.ndarray # (vec_size,) int32, the arrival of the last captured frame
-    latency_offset : jnp.ndarray # (vec_size,) float32, seconds added to the latency of each frame, drawn at the reset
+    last_available_substep : jnp.ndarray # (vec_size,) int32, the arrival of the last captured sample
+    latency_offset : jnp.ndarray # (vec_size,) float32, seconds added to the latency of each sample, drawn at the reset
     rng_key : jnp.ndarray
 
 
@@ -748,17 +764,22 @@ def _get_data_path(data : Any, path : str) -> Any:
     return data
 
 
-def _write_camera_frame(frames : CameraFrames, mask : jnp.ndarray, mjx_data : mjx.Data,
-                        capture_substep : jnp.ndarray, available_substep : jnp.ndarray) -> CameraFrames:
-    """Store the current render state as a new frame of the envs in mask, in the slot of their oldest frame."""
+def _write_delay_frame(frames : DelayFrames, mask : jnp.ndarray,
+                       sample : tuple[dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray],
+                       capture_substep : jnp.ndarray, available_substep : jnp.ndarray) -> DelayFrames:
+    """Store a sample (render fields, joint states, link states, see MjxAdapter._delay_sample) as the newest one of the
+    envs in mask, in the slot of their oldest sample."""
+    render_values, joint_state, link_state = sample
     envs = jnp.arange(mask.shape[0])
     slot = frames.next_slot
     def put(buffer, value):
         value_mask = mask.reshape(mask.shape + (1,)*(value.ndim-1))
-        return buffer.at[slot, envs].set(jnp.where(value_mask, value, buffer[slot, envs]))
+        return buffer.at[slot, envs].set(jnp.where(value_mask, value.astype(buffer.dtype), buffer[slot, envs]))
     return dataclasses.replace(frames,
-                               render_fields = {path : put(buffer, _get_data_path(mjx_data, path))
+                               render_fields = {path : put(buffer, render_values[path])
                                                 for path, buffer in frames.render_fields.items()},
+                               joint_state_pveae = put(frames.joint_state_pveae, joint_state),
+                               link_state = put(frames.link_state, link_state),
                                capture_substep = put(frames.capture_substep, capture_substep),
                                available_substep = put(frames.available_substep, available_substep),
                                next_slot = jnp.where(mask, (slot+1) % frames.capture_substep.shape[0], slot),
@@ -1349,9 +1370,14 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         self._body_unscalable_reason : dict[int, str] = {}
         self._geometry_altered = False # whether alter_model ever scaled a link
         self._host_geometry : dict[str, np.ndarray] | None = None # CPU copy of the per-env geometry, None when stale
-        self._camera_timings : dict[str, CameraTiming] = {} # set_camera_timing, fixed once startup compiles the step
-        self._camera_frames : dict[str, CameraFrames] = {} # frames of the cameras with a timing, allocated in startup
-        self._camera_frames_reset_mask : jnp.ndarray | None = None # envs whose frames reset_camera_frames has yet to drop
+        self._delays : dict[str, DelayTiming] = {} # define_delay, fixed once startup compiles the step
+        self._joint_delays : dict[tuple[str,str], str] = {} # joint -> its delay stream, see set_monitored_joints
+        self._link_delays : dict[tuple[str,str], str] = {} # link -> its delay stream, see set_monitored_links
+        self._camera_delays : dict[str, str] = {} # camera -> its delay stream, see set_monitored_cameras
+        self._delay_members : dict[str, DelayMembers] = {} # the elements of each delay stream, resolved in startup
+        self._delay_frames : dict[str, DelayFrames] = {} # the samples of each delay stream, allocated in startup
+        self._delay_frames_reset_mask : jnp.ndarray | None = None # envs whose samples reset_delays has yet to drop
+        self._delayed_columns_cache : dict[str, dict[str, tuple[th.Tensor, th.Tensor]]] = {} # see _delayed_columns
         self._started_up = False
         self._must_init_step = True # so that run() also works before the first step(), starting from cleared stats
         self._total_iterations = 0
@@ -1648,14 +1674,27 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return mjx.get_depth(render_context, cidx, pixels, max_depth)*max_depth
 
     @staticmethod
-    @partial(jit_th_synced)
-    def _camera_frame_data_jax(frames : CameraFrames, mjx_data : mjx.Data, sim_substeps : jnp.ndarray) -> tuple[mjx.Data, jnp.ndarray]:
-        """The data to render the newest frame that has arrived in each env, and the substep the frame was captured at."""
+    def _arrived_slot(frames : DelayFrames, sim_substeps : jnp.ndarray) -> jnp.ndarray:
+        """The slot of the newest sample of a delay stream that has arrived, in each env."""
         arrived = frames.available_substep <= sim_substeps[None, :]
-        slot = jnp.argmax(jnp.where(arrived, frames.capture_substep, -1), axis=0)
+        return jnp.argmax(jnp.where(arrived, frames.capture_substep, -1), axis=0)
+
+    @staticmethod
+    @partial(jit_th_synced)
+    def _delay_frame_data_jax(frames : DelayFrames, mjx_data : mjx.Data, sim_substeps : jnp.ndarray) -> tuple[mjx.Data, jnp.ndarray]:
+        """The data to render the newest sample that has arrived in each env, and the substep it was captured at."""
+        slot = MjxAdapter._arrived_slot(frames, sim_substeps)
         envs = jnp.arange(slot.shape[0])
         data = mjx_data.tree_replace({path : buffer[slot, envs] for path, buffer in frames.render_fields.items()})
         return data, frames.capture_substep[slot, envs]
+
+    @staticmethod
+    @partial(jit_th_synced)
+    def _delayed_states_jax(frames : DelayFrames, sim_substeps : jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
+        """The joint states and the link states of the newest sample that has arrived in each env."""
+        slot = MjxAdapter._arrived_slot(frames, sim_substeps)
+        envs = jnp.arange(slot.shape[0])
+        return frames.joint_state_pveae[slot, envs], frames.link_state[slot, envs]
 
     @staticmethod
     @partial(jit_th_synced, static_argnames=["render_context","cam_indexes","want_rgb","want_depth"])
@@ -1997,62 +2036,61 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         _ = self._mjx_integrate_and_forward(self._sim_state.mjx_model, copy.deepcopy(self._sim_state.mjx_data)) # trigger jit compile
         ggLog.info(f"Compiled.")
         self._forward_needed = True
-        self._init_camera_frames()
+        self._init_delay_frames()
         self._started_up = True
 
-    def set_camera_timing(self, camera_name : str,
-                                fps : float,
-                                latency : DistributionDef = 0.0,
-                                in_order : bool = True,
-                                seed : int = 0,
-                                latency_offset : DistributionDef = 0.0):
-        """Give a camera a frame rate and a latency, so that get_camera_images returns, as from a real camera, the
-        newest frame that has arrived instead of the current state.
+    @override
+    def define_delay(self, name : str,
+                           fps : float,
+                           latency : DistributionDef = 0.0,
+                           latency_offset : DistributionDef = 0.0,
+                           in_order : bool = True,
+                           seed : int = 0):
+        """Define a delay stream, which samples the joints, links and cameras assigned to it (the delays of
+        set_monitored_joints, set_monitored_links and set_monitored_cameras) at a rate of its own, each sample arriving
+        after a latency, as from a real sensor. With use_delayed, getJointsState, getExtendedJointsState,
+        getLinksState, getLinksPose and get_camera_images return for these elements the newest sample that has arrived
+        instead of the current state. The elements of the same stream share their samples: they are what those elements
+        were at the same instant, and they arrive together.
 
-        The camera captures a frame every 1/fps seconds, rounded to whole substeps, at a phase of its own in each env.
-        Each frame arrives after a latency drawn from `latency` for that frame and env, plus the `latency_offset` its
-        env drew when its frames were last reset. The sum is rounded to whole substeps and is never less than zero.
-        get_camera_images renders, in each env, the newest frame that has arrived, and reports the time it was
-        captured in Renderings.times. A frame keeps where the geoms, cameras and lights were: the model is the
-        current one, so alter_model and alter_visuals changes show at once.
+        The stream samples every 1/fps seconds, rounded to whole substeps, at a phase of its own in each env.
+        Each sample arrives after a latency drawn from `latency` for that sample and env, plus the `latency_offset` its
+        env drew when its samples were last reset. The sum is rounded to whole substeps and is never less than zero.
+        A camera renders a sample from where the geoms, cameras and lights were, and Renderings.times reports when it
+        was captured: the model is the current one, so alter_model and alter_visuals changes show at once.
 
-        After resetWorld, and in the envs passed to reset_camera_frames, the frames captured so far are dropped and
-        the state at the reset becomes a frame that has already arrived. Setting the state of joints or links does
-        not drop frames, as environments also move links during an episode (e.g. markers): call
-        reset_camera_frames when an episode starts.
+        After resetWorld, and in the envs passed to reset_delays, the samples taken so far are dropped and the state at
+        the reset becomes a sample that has already arrived. Setting the state of joints or links does not drop
+        samples, as environments also move links during an episode (e.g. markers): call reset_delays when an episode
+        starts.
 
-        Only the warp render backend supports it. Must be called after build_scenario and before startup.
+        Must be called after build_scenario and before startup. A stream with cameras needs the warp render backend.
 
         Parameters
         ----------
-        camera_name : str
-            The camera, one of get_detected_cameras(). It must also be monitored.
+        name : str
+            Name of the stream, which the delays of set_monitored_* refer to. Defining it again replaces it.
         fps : float
-            Frame rate of the camera, at most one frame per substep.
+            Sampling rate of the stream, at most one sample per substep.
         latency : DistributionDef
-            Time from the capture of a frame to its arrival, in seconds: a constant, or a ("uniform", (low, high)),
+            Time from the capture of a sample to its arrival, in seconds: a constant, or a ("uniform", (low, high)),
             ("loguniform", (low, high)) or ("normal", (mean, std[, clamp_width])) distribution. The normal one is
             clamped at clamp_width standard deviations, 5 by default, as in sample_distr. Its draws can reach below
-            zero, where the latency of a frame is clipped, as long as its mean plus the lowest latency_offset does not.
-        in_order : bool
-            If True a frame never arrives before the one captured before it, as through a single pipeline: it waits
-            for the previous one. If False a frame can overtake the previous one, which is then never returned.
-        seed : int
-            Seed of the latency and phase draws of this camera.
+            zero, where the latency of a sample is clipped, as long as its mean plus the lowest latency_offset does not.
         latency_offset : DistributionDef
-            Seconds added to the latency of every frame of an env, a distribution as `latency`. Each env draws its own
-            when its frames are reset (resetWorld, reset_camera_frames), so once per episode. With a zero-mean normal
-            `latency` it is the mean latency of the episode, and `latency` the spread of the frames around it.
+            Seconds added to the latency of every sample of an env, a distribution as `latency`. Each env draws its own
+            when its samples are reset (resetWorld, reset_delays), so once per episode. With a zero-mean normal
+            `latency` it is the mean latency of the episode, and `latency` the spread of the samples around it.
+        in_order : bool
+            If True a sample never arrives before the one taken before it, as through a single pipeline: it waits
+            for the previous one. If False a sample can overtake the previous one, which is then never returned.
+        seed : int
+            Seed of the latency and phase draws of this stream.
         """
         if not self._scenario_built:
-            raise RuntimeError("set_camera_timing must be called after build_scenario")
+            raise RuntimeError("define_delay must be called after build_scenario")
         if self._started_up:
-            raise RuntimeError("set_camera_timing must be called before startup, which compiles the simulation step")
-        if not self._enable_rendering or self._render_backend != "warp":
-            raise NotImplementedError(f"set_camera_timing needs rendering with the warp render backend, got "
-                                      f"enable_rendering={self._enable_rendering}, render_backend='{self._render_backend}'")
-        if camera_name not in self._cname2cid:
-            raise ValueError(f"Unknown camera '{camera_name}', the cameras are {list(self._cname2cid.keys())}")
+            raise RuntimeError("define_delay must be called before startup, which compiles the simulation step")
         if fps <= 0:
             raise ValueError(f"fps must be positive, got {fps}")
         latency_type, params, low, high = _parse_latency_distr("latency", latency)
@@ -2060,111 +2098,211 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         if low + offset_low < 0:
             raise ValueError(f"The latency must not be negative: only the draws of a normal distribution can reach below "
                              f"zero, not its mean. Got latency={latency}, latency_offset={latency_offset}")
-        timing = CameraTiming(period_substeps = max(1, round(1/(fps*self._sim_step_dt))),
-                              latency_type = latency_type, # type: ignore
-                              latency_params = params,
-                              latency_offset_type = offset_type, # type: ignore
-                              latency_offset_params = offset_params,
-                              max_latency_substeps = round((high + offset_high)/self._sim_step_dt),
-                              in_order = in_order,
-                              seed = seed)
-        self._camera_timings[camera_name] = timing
-        ggLog.info(f"Camera '{camera_name}' captures every {timing.period_substeps} substeps "
-                   f"({1/(timing.period_substeps*self._sim_step_dt):.2f} fps), latency {latency_type}{params} "
+        timing = DelayTiming(period_substeps = max(1, round(1/(fps*self._sim_step_dt))),
+                             latency_type = latency_type, # type: ignore
+                             latency_params = params,
+                             latency_offset_type = offset_type, # type: ignore
+                             latency_offset_params = offset_params,
+                             max_latency_substeps = round((high + offset_high)/self._sim_step_dt),
+                             in_order = in_order,
+                             seed = seed)
+        self._delays[name] = timing
+        ggLog.info(f"Delay '{name}' samples every {timing.period_substeps} substeps "
+                   f"({1/(timing.period_substeps*self._sim_step_dt):.2f} Hz), latency {latency_type}{params} "
                    f"plus a per-reset offset {offset_type}{offset_params}, "
-                   f"up to {timing.max_latency_substeps} substeps, {timing.slots} frames kept per env")
+                   f"up to {timing.max_latency_substeps} substeps, {timing.slots} samples kept per env")
+
+    def _assign_delays(self, element_delays : dict, delays : Mapping[Any, str | None], known : Mapping, kind : str):
+        """Record in element_delays the delay stream of each element of delays, or remove it where it is None."""
+        if self._started_up:
+            raise RuntimeError(f"The delays of the {kind}s must be assigned before startup, which allocates their samples")
+        unknown = [element for element in delays if element not in known]
+        if unknown:
+            raise ValueError(f"Unknown {kind}s {unknown}, cannot assign them a delay")
+        for element, delay_name in delays.items():
+            if delay_name is None:
+                element_delays.pop(element, None)
+            else:
+                element_delays[element] = delay_name
 
     @override
-    def reset_camera_frames(self, vec_mask : th.Tensor | None = None):
-        """Drop the frames the cameras with a timing (set_camera_timing) have captured so far, in the envs of
-        vec_mask (all if None). The state these envs are next simulated or rendered from becomes a frame that has
-        already arrived, so the first images of an episode show its start and not the end of the previous one. These
-        envs also draw their latency_offset again."""
-        if len(self._camera_timings) == 0:
+    def reset_delays(self, vec_mask : th.Tensor | None = None):
+        """Drop the samples the delay streams (define_delay) have taken so far, in the envs of vec_mask (all if None).
+        The state these envs are next simulated or read from becomes a sample that has already arrived, so the first
+        delayed values of an episode show its start and not the end of the previous one. These envs also draw their
+        latency_offset again."""
+        if len(self._delays) == 0:
             return
         mask = jnp.array(self._vec_mask_to_jax(vec_mask), copy=True) # the caller may change its mask before the reset
-        if self._camera_frames_reset_mask is not None:
-            mask = jnp.logical_or(mask, self._camera_frames_reset_mask)
-        self._camera_frames_reset_mask = mask
+        if self._delay_frames_reset_mask is not None:
+            mask = jnp.logical_or(mask, self._delay_frames_reset_mask)
+        self._delay_frames_reset_mask = mask
 
-    def _init_camera_frames(self):
-        """Allocate the frames of the cameras with a timing, all to be reset at the first forwarded state."""
-        self._camera_frames = {}
-        if len(self._camera_timings) == 0:
-            return
+    def _init_delay_frames(self):
+        """Resolve the elements of the delay streams and allocate their samples, all to be reset at the first
+        forwarded state."""
+        self._delay_members = {}
+        self._delay_frames = {}
+        self._delayed_columns_cache = {}
+        assigned = set(self._joint_delays.values()) | set(self._link_delays.values()) | set(self._camera_delays.values())
+        undefined = sorted(assigned - set(self._delays.keys()))
+        if undefined:
+            raise RuntimeError(f"Delays {undefined} are assigned to some elements but never defined with define_delay")
+        unmonitored_cameras = [cam for cam in self._camera_delays if cam not in self._monitored_cameras]
+        if unmonitored_cameras:
+            raise RuntimeError(f"Cameras {unmonitored_cameras} have a delay but are not monitored, "
+                               f"monitored cameras are {self._monitored_cameras}")
         data = self._sim_state.mjx_data
         top_fields = {f.name for f in dataclasses.fields(data)}
         impl = getattr(data, "_impl", None)
         impl_fields = {f.name for f in dataclasses.fields(impl)} if dataclasses.is_dataclass(impl) else set()
-        paths = [name if name in top_fields else "_impl."+name
-                 for name in CAMERA_FRAME_FIELDS if name in top_fields or name in impl_fields]
-        for cam, timing in self._camera_timings.items():
-            if cam not in self._monitored_cameras:
-                raise RuntimeError(f"Camera '{cam}' has a timing but is not monitored, monitored cameras are {self._monitored_cameras}")
-            def full(shape, dtype, value):
-                return jnp.full(shape, value, dtype=dtype, device=self._jax_device)
-            self._camera_frames[cam] = CameraFrames(
+        render_paths = tuple(name if name in top_fields else "_impl."+name
+                             for name in CAMERA_FRAME_FIELDS if name in top_fields or name in impl_fields)
+        def ids(values : list[int]) -> jnp.ndarray:
+            return jnp.array(values, dtype=jnp.int32, device=self._jax_device)
+        def full(shape, dtype, value):
+            return jnp.full(shape, value, dtype=dtype, device=self._jax_device)
+        for name, timing in self._delays.items():
+            joints = tuple(j for j, d in self._joint_delays.items() if d == name)
+            links = [l for l, d in self._link_delays.items() if d == name]
+            cameras = tuple(c for c, d in self._camera_delays.items() if d == name)
+            if not (joints or links or cameras):
+                ggLog.warn(f"Delay '{name}' has no joints, links or cameras assigned: it takes no samples")
+                continue
+            if cameras and (not self._enable_rendering or self._render_backend != "warp"):
+                raise NotImplementedError(f"Delay '{name}' has the cameras {list(cameras)}, which need rendering with the "
+                                          f"warp render backend, got enable_rendering={self._enable_rendering}, "
+                                          f"render_backend='{self._render_backend}'")
+            body_links = [l for l in links if self._lname2lid[l] < self._nbody]
+            site_links = [l for l in links if self._lname2lid[l] >= self._nbody]
+            jids = ids([self._jname2jid[j] for j in joints])
+            members = DelayMembers(joints = joints,
+                                   links = tuple(body_links + site_links),
+                                   cameras = cameras,
+                                   qpadr = self._sim_conf.jnt_qposadr[jids],
+                                   qvadr = self._sim_conf.jnt_dofadr[jids],
+                                   body_ids = ids([self._lname2lid[l] for l in body_links]),
+                                   site_ids = ids([self._lname2lid[l] - self._nbody for l in site_links]),
+                                   render_paths = render_paths if cameras else ())
+            self._delay_members[name] = members
+            self._delay_frames[name] = DelayFrames(
                 render_fields = {path : jnp.zeros((timing.slots,)+_get_data_path(data, path).shape,
                                                   dtype=_get_data_path(data, path).dtype, device=self._jax_device)
-                                 for path in paths},
+                                 for path in members.render_paths},
+                joint_state_pveae = full((timing.slots, self._vec_size, len(members.joints), 5), self._jax_float_dtype, 0.0),
+                link_state = full((timing.slots, self._vec_size, len(members.links), 13), self._jax_float_dtype, 0.0),
                 capture_substep = full((timing.slots, self._vec_size), jnp.int32, 0),
                 available_substep = full((timing.slots, self._vec_size), jnp.int32, _NEVER_SUBSTEP),
                 next_slot = full((self._vec_size,), jnp.int32, 0),
                 next_capture_substep = full((self._vec_size,), jnp.int32, 0),
                 last_available_substep = full((self._vec_size,), jnp.int32, 0),
                 latency_offset = full((self._vec_size,), jnp.float32, 0.0),
-                rng_key =jax.device_put(jax.random.PRNGKey(timing.seed), self._jax_device))
-        self._camera_frames_reset_mask = self._all_vecs
+                rng_key = jax.device_put(jax.random.PRNGKey(timing.seed), self._jax_device))
+            ggLog.info(f"Delay '{name}' samples the joints {list(members.joints)}, the links {list(members.links)} and "
+                       f"the cameras {list(members.cameras)}")
+        self._delay_frames_reset_mask = self._all_vecs if self._delay_frames else None
 
-    def _reset_camera_frames_if_needed(self):
-        """Apply reset_camera_frames. Must run on a forwarded state, the one the envs are next simulated or rendered from."""
-        if self._camera_frames_reset_mask is not None:
-            self._camera_frames = self._reset_camera_frames_jax(self._camera_frames,
-                                                                self._sim_state.mjx_data,
-                                                                self._sim_state.sim_substeps,
-                                                                self._camera_frames_reset_mask)
-            self._camera_frames_reset_mask = None
+    def _delay_sample(self, members : DelayMembers, mjx_data : mjx.Data, sim_conf : SimConf
+                      ) -> tuple[dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray]:
+        """The elements of a delay stream in mjx_data: the render fields of its cameras, the states of its joints, of
+        shape (vec_size, joints, 5), and those of its links, of shape (vec_size, links, 13)."""
+        vec_size = mjx_data.qpos.shape[0]
+        render_values = {path : _get_data_path(mjx_data, path) for path in members.render_paths}
+        if len(members.joints) > 0:
+            joint_state = MjxAdapter._get_vec_joint_states_raw_pveae(members.qpadr, members.qvadr, mjx_data)
+        else:
+            joint_state = jnp.zeros((vec_size, 0, 5))
+        link_states = []
+        if members.body_ids.shape[0] > 0:
+            link_states.append(MjxAdapter._get_links_state_jax(members.body_ids, sim_conf.body_rootid, mjx_data))
+        if members.site_ids.shape[0] > 0:
+            link_states.append(MjxAdapter._get_sites_state_jax(members.site_ids, sim_conf.site_bodyid, sim_conf.body_rootid,
+                                                               mjx_data))
+        link_state = jnp.concatenate(link_states, axis=1) if link_states else jnp.zeros((vec_size, 0, 13))
+        return render_values, joint_state, link_state
 
-    @partial(jit_th_synced, static_argnames=("self",), donate_argnames=("camera_frames",))
-    def _reset_camera_frames_jax(self, camera_frames : dict[str, CameraFrames], mjx_data : mjx.Data,
-                                 sim_substeps : jnp.ndarray, vec_mask : jnp.ndarray) -> dict[str, CameraFrames]:
+    def _reset_delay_frames_if_needed(self):
+        """Apply reset_delays. Must run on a forwarded state, the one the envs are next simulated or read from."""
+        if self._delay_frames_reset_mask is not None:
+            if self._delay_frames:
+                self._delay_frames = self._reset_delay_frames_jax(self._delay_frames,
+                                                                  self._sim_state.mjx_data,
+                                                                  self._sim_conf,
+                                                                  self._sim_state.sim_substeps,
+                                                                  self._delay_frames_reset_mask)
+            self._delay_frames_reset_mask = None
+
+    @partial(jit_th_synced, static_argnames=("self",), donate_argnames=("delay_frames",))
+    def _reset_delay_frames_jax(self, delay_frames : dict[str, DelayFrames], mjx_data : mjx.Data, sim_conf : SimConf,
+                                sim_substeps : jnp.ndarray, vec_mask : jnp.ndarray) -> dict[str, DelayFrames]:
         reset = {}
-        for cam, frames in camera_frames.items():
-            timing = self._camera_timings[cam]
+        for name, frames in delay_frames.items():
+            timing = self._delays[name]
             rng_key, phase_key = jax.random.split(frames.rng_key)
             frames = dataclasses.replace(frames,
                                          available_substep = jnp.where(vec_mask[None, :], _NEVER_SUBSTEP, frames.available_substep),
                                          rng_key = rng_key)
-            frames = _write_camera_frame(frames, vec_mask, mjx_data, sim_substeps, sim_substeps)
+            frames = _write_delay_frame(frames, vec_mask, self._delay_sample(self._delay_members[name], mjx_data, sim_conf),
+                                        sim_substeps, sim_substeps)
             phase = jax.random.randint(phase_key, sim_substeps.shape, 1, timing.period_substeps+1, dtype=jnp.int32)
             latency_offset = timing.sample_latency_offset(jax.random.fold_in(phase_key, 1), sim_substeps.shape)
-            reset[cam] = dataclasses.replace(frames,
-                                             next_capture_substep = jnp.where(vec_mask, sim_substeps+phase,
-                                                                              frames.next_capture_substep),
-                                             latency_offset = jnp.where(vec_mask,
-                                                                        latency_offset.astype(frames.latency_offset.dtype),
-                                                                        frames.latency_offset))
+            reset[name] = dataclasses.replace(frames,
+                                              next_capture_substep = jnp.where(vec_mask, sim_substeps+phase,
+                                                                               frames.next_capture_substep),
+                                              latency_offset = jnp.where(vec_mask,
+                                                                         latency_offset.astype(frames.latency_offset.dtype),
+                                                                         frames.latency_offset))
         return reset
 
-    def _capture_camera_frames(self, camera_frames : dict[str, CameraFrames], mjx_data : mjx.Data,
-                               sim_substeps : jnp.ndarray, active : jnp.ndarray) -> dict[str, CameraFrames]:
-        """Capture a frame of each camera with a timing, in the envs that have reached their next capture. Runs after each substep."""
+    def _capture_delay_frames(self, delay_frames : dict[str, DelayFrames], mjx_data : mjx.Data, sim_conf : SimConf,
+                              sim_substeps : jnp.ndarray, active : jnp.ndarray) -> dict[str, DelayFrames]:
+        """Take a sample of each delay stream, in the envs that have reached their next capture. Runs after each substep."""
         captured = {}
-        for cam, frames in camera_frames.items():
-            timing = self._camera_timings[cam]
+        for name, frames in delay_frames.items():
+            timing = self._delays[name]
             capture = jnp.logical_and(active, sim_substeps >= frames.next_capture_substep)
             rng_key, latency_key = jax.random.split(frames.rng_key)
             available = sim_substeps + timing.sample_latency_substeps(latency_key, sim_substeps.shape, self._sim_step_dt,
                                                                       frames.latency_offset)
             if timing.in_order:
                 available = jnp.maximum(available, frames.last_available_substep)
-            frames = _write_camera_frame(frames, capture, mjx_data, sim_substeps, available)
-            captured[cam] = dataclasses.replace(frames,
-                                                rng_key = rng_key,
-                                                next_capture_substep = jnp.where(capture,
-                                                                                 frames.next_capture_substep+timing.period_substeps,
-                                                                                 frames.next_capture_substep))
+            frames = _write_delay_frame(frames, capture, self._delay_sample(self._delay_members[name], mjx_data, sim_conf),
+                                        sim_substeps, available)
+            captured[name] = dataclasses.replace(frames,
+                                                 rng_key = rng_key,
+                                                 next_capture_substep = jnp.where(capture,
+                                                                                  frames.next_capture_substep+timing.period_substeps,
+                                                                                  frames.next_capture_substep))
         return captured
+
+    def _delayed_columns(self, kind : Literal["joints", "links"]) -> dict[str, tuple[th.Tensor, th.Tensor]]:
+        """For each delay stream that samples some of the monitored joints (or links): their indexes among the
+        monitored ones, and among those of the stream. Cached until the monitored joints (or links) change."""
+        cached = self._delayed_columns_cache.get(kind)
+        if cached is not None:
+            return cached
+        monitored = self._monitored_joints if kind == "joints" else self._monitored_links
+        columns = {}
+        for name, members in self._delay_members.items():
+            stream_elements = members.joints if kind == "joints" else members.links
+            pairs = [(i, stream_elements.index(tuple(element))) for i, element in enumerate(monitored)
+                     if tuple(element) in stream_elements]
+            if pairs:
+                columns[name] = (th.tensor([p[0] for p in pairs], dtype=th.long, device=self._out_th_device),
+                                 th.tensor([p[1] for p in pairs], dtype=th.long, device=self._out_th_device))
+        self._delayed_columns_cache[kind] = columns
+        return columns
+
+    def _apply_delays(self, kind : Literal["joints", "links"], monitored_state : th.Tensor) -> th.Tensor:
+        """monitored_state, the state of all the monitored joints (or links) in their monitored order, with that of
+        those with a delay replaced by the newest arrived sample of their delay stream. Writes into monitored_state,
+        which must be owned by the caller."""
+        self._reset_delay_frames_if_needed()
+        for name, (monitored_idxs, stream_idxs) in self._delayed_columns(kind).items():
+            joint_state, link_state = MjxAdapter._delayed_states_jax(self._delay_frames[name], self._sim_state.sim_substeps)
+            delayed = jax2th_copy(joint_state if kind == "joints" else link_state, th_device=self._out_th_device)
+            monitored_state[:, monitored_idxs] = delayed[:, stream_idxs].to(monitored_state.dtype)
+        return monitored_state
 
     def _camera_frame_times(self, capture_substep : jnp.ndarray, vec_mask : th.Tensor, out_th_device : th.device,
                             use_fixed_shapes : bool) -> th.Tensor:
@@ -2312,8 +2450,12 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return list(self._cname2cid.keys())
 
     @override
-    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str,str]]):
+    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str,str]],
+                                   delays : Mapping[tuple[str,str], str | None] | None = None):
+        if delays:
+            self._assign_delays(self._joint_delays, delays, self._jname2jid, "joint")
         super().set_monitored_joints(jointsToObserve)
+        self._delayed_columns_cache.pop("joints", None)
         # Cache Python versions to avoid JAX->numpy sync in getters
         monitored_jids_list = [self._jname2jid[jn] for jn in self._monitored_joints]
         self._monitored_jid_to_idx = {jid: idx for idx, jid in enumerate(monitored_jids_list)}
@@ -2327,8 +2469,12 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                                                               for jn in self._monitored_joints],[])).unsqueeze(0)
 
     @override
-    def set_monitored_links(self, linksToObserve: Sequence[tuple[str,str]]):
+    def set_monitored_links(self, linksToObserve: Sequence[tuple[str,str]],
+                                  delays : Mapping[tuple[str,str], str | None] | None = None):
+        if delays:
+            self._assign_delays(self._link_delays, delays, self._lname2lid, "link")
         super().set_monitored_links(linksToObserve)
+        self._delayed_columns_cache.pop("links", None)
         # Cache Python versions to avoid JAX->numpy sync in getters
         # Unified lid includes both bodies (lid < nbody) and sites (lid = nbody + sid)
         monitored_lids_list = [self._lname2lid[ln] for ln in self._monitored_links]
@@ -2359,6 +2505,13 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         self._monitored_lid_to_idx = {lid: idx for idx, lid in enumerate(monitored_lids_list)}
         # _monitored_links stays in user order (set by super())
         self._rebuild_step_stats_arrs()
+
+    @override
+    def set_monitored_cameras(self, camera_names : Sequence[str] = [],
+                                    delays : Mapping[str, str | None] | None = None):
+        if delays:
+            self._assign_delays(self._camera_delays, delays, self._cname2cid, "camera")
+        super().set_monitored_cameras(camera_names)
 
     @override
     def set_monitored_collision_pairs(self, collision_pairs: Sequence[tuple[tuple[str,str], tuple[str,str]]]):
@@ -2477,31 +2630,31 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         opt = sim_state.mjx_model.opt
         return sim_state.replace_d({"mjx_model" : sim_state.mjx_model.replace(opt=opt.replace(timestep=timesteps.astype(opt.timestep.dtype)))})
 
-    def _substep(self, sim_state_conf : tuple[SimState, SimConf, jnp.ndarray, dict[str, CameraFrames]], i : jnp.ndarray):
-        sim_state, sim_conf, env_iterations, camera_frames = sim_state_conf
+    def _substep(self, sim_state_conf : tuple[SimState, SimConf, jnp.ndarray, dict[str, DelayFrames]], i : jnp.ndarray):
+        sim_state, sim_conf, env_iterations, delay_frames = sim_state_conf
         active = i < env_iterations
         sim_state = MjxAdapter._set_sim_timestep(sim_state, jnp.where(active, self._sim_step_dt, 0.0))
         (sim_state, sim_conf), joint_state = self._sim_step_fast_for_scan_full_pveae((sim_state, sim_conf), None)
         sim_substeps = sim_state.sim_substeps + active.astype(sim_state.sim_substeps.dtype)
         sim_state = sim_state.replace_d({"sim_substeps" : sim_substeps,
                                             "sim_time" : sim_substeps.astype(sim_state.sim_time.dtype)*self._sim_step_dt})
-        camera_frames = self._capture_camera_frames(camera_frames, sim_state.mjx_data, sim_substeps, active)
-        return (sim_state, sim_conf, env_iterations, camera_frames), joint_state
+        delay_frames = self._capture_delay_frames(delay_frames, sim_state.mjx_data, sim_conf, sim_substeps, active)
+        return (sim_state, sim_conf, env_iterations, delay_frames), joint_state
 
-    @partial(jit_th_synced, static_argnames=("self","iterations","must_init_step"), donate_argnames=("sim_state","camera_frames"))
+    @partial(jit_th_synced, static_argnames=("self","iterations","must_init_step"), donate_argnames=("sim_state","delay_frames"))
     def _run_fast_save_full_jpveae(self, sim_state : SimState, iterations : int, sim_conf : SimConf, must_init_step : bool,
-                                   env_iterations : jnp.ndarray, camera_frames : dict[str, CameraFrames]
-                                   ) -> tuple[SimState, dict[str, CameraFrames], jnp.ndarray | None]:
+                                   env_iterations : jnp.ndarray, delay_frames : dict[str, DelayFrames]
+                                   ) -> tuple[SimState, dict[str, DelayFrames], jnp.ndarray | None]:
         """Run `iterations` substeps, of which env i only simulates the first env_iterations[i].
 
         Once past its own count an env is frozen: its timestep is set to 0, and neither its clock nor its step
         statistics advance, so what it reports does not depend on how long the other envs are simulated.
-        The cameras with a timing capture their frames along the way.
+        The delay streams take their samples along the way.
         """
         if must_init_step:
             sim_state = MjxAdapter._clear_step_stats(sim_state)
-        (sim_state, sim_conf, _, camera_frames), joints_state_history = jax.lax.scan(self._substep,
-                                                  init = (sim_state, sim_conf, env_iterations, camera_frames),
+        (sim_state, sim_conf, _, delay_frames), joints_state_history = jax.lax.scan(self._substep,
+                                                  init = (sim_state, sim_conf, env_iterations, delay_frames),
                                                   xs = jnp.arange(iterations, dtype=jnp.int32),
                                                   length = iterations)
         # sim_state, joint_stats_arr  = jax.lax.fori_loop(lower=0, upper=iterations,
@@ -2512,7 +2665,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         # An env that has not simulated a single substep since the stats were cleared reports its current state,
         # rather than empty (+-inf) statistics
         sim_state = MjxAdapter._update_step_stats(sim_state, sim_conf, sim_state.stats_step_count == 0)
-        return sim_state, camera_frames, joints_state_history
+        return sim_state, delay_frames, joints_state_history
 
     def _get_joint_state_for_history(self, sim_state : SimState) -> jnp.ndarray:
         return MjxAdapter._get_vec_joint_states_raw_pveaec( self._sim_conf.monitored_qpadr,
@@ -2586,12 +2739,12 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         # The Euler stepper integrates with the forward quantities of the current state (it forwards after
         # integrating, not before), so a pending forward (after a reset or a state set) has to happen first
         self._forward_if_needed()
-        self._reset_camera_frames_if_needed()
+        self._reset_delay_frames_if_needed()
         record_time("MjxAdapter.run: before fast step")
-        self._sim_state, self._camera_frames, joints_state_history = self._run_fast_save_full_jpveae(self._sim_state, iterations, self._sim_conf,
-                                                                                                     self._must_init_step,
-                                                                                                     self._env_iterations_to_jax(env_iterations),
-                                                                                                     self._camera_frames)
+        self._sim_state, self._delay_frames, joints_state_history = self._run_fast_save_full_jpveae(self._sim_state, iterations, self._sim_conf,
+                                                                                                    self._must_init_step,
+                                                                                                    self._env_iterations_to_jax(env_iterations),
+                                                                                                    self._delay_frames)
         record_time("MjxAdapter.run: after fast step")
         self._must_init_step = False
         self._forward_needed = False
@@ -2800,10 +2953,10 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                           out_depth : list[th.Tensor] | None = None,
                           use_fixed_shapes : bool = False,
                           original_visuals : bool = False,
-                          camera_timing : bool = True):
-        """Render rgb and/or depth for the requested cameras with a single warp pass each. With camera_timing the
-        cameras with a timing (set_camera_timing) render their newest frame that has arrived, without it the current
-        state as the other cameras do. With original_visuals what alter_visuals changed is put back to the original."""
+                          use_delayed : bool = False):
+        """Render rgb and/or depth for the requested cameras with a single warp pass each. With use_delayed the
+        cameras with a delay render the newest arrived sample of their delay stream, without it the current state as
+        the other cameras do. With original_visuals what alter_visuals changed is put back to the original."""
         if not self._warp_render_context_pytrees:
             raise RuntimeError("Warp rendering is not initialized")
         if want_rgb and not self._warp_render_has_rgb:
@@ -2816,7 +2969,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         nvecs = self._vec_size if use_fixed_shapes else int(th.count_nonzero(vec_mask).item()) #type: ignore
         times = self._render_times(vec_mask, len(requestedCameras), out_th_device, use_fixed_shapes)
         self._forward_if_needed()
-        self._reset_camera_frames_if_needed()
+        self._reset_delay_frames_if_needed()
         def _with_visuals(sim_state : SimState) -> SimState:
             if not original_visuals:
                 return sim_state
@@ -2848,10 +3001,10 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         rgb_imgs : list[th.Tensor] | None = [] if want_rgb else None
         depth_imgs : list[th.Tensor] | None = [] if want_depth else None
         for cam_i, cam in enumerate(requestedCameras):
-            if camera_timing and cam in self._camera_frames:
-                frame_data, capture_substep = MjxAdapter._camera_frame_data_jax(self._camera_frames[cam],
-                                                                                self._sim_state.mjx_data,
-                                                                                self._sim_state.sim_substeps)
+            if use_delayed and self._camera_delays.get(cam) in self._delay_frames:
+                frame_data, capture_substep = MjxAdapter._delay_frame_data_jax(self._delay_frames[self._camera_delays[cam]],
+                                                                               self._sim_state.mjx_data,
+                                                                               self._sim_state.sim_substeps)
                 cam_sim_state = _with_visuals(self._sim_state.replace_v("mjx_data", frame_data))
                 times[:, cam_i] = self._camera_frame_times(capture_substep, vec_mask, out_th_device, use_fixed_shapes)
             else:
@@ -2896,12 +3049,9 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
 
     @override
     def get_original_visuals_camera_images(self, requestedCameras : list[str], rgb : bool = True, depth : bool = False,
-                                           apply_camera_timing : bool = False) -> Renderings:
+                                           use_delayed : bool = False) -> Renderings:
         """Render as if alter_visuals had never been called, so with the original colors, lights and camera poses.
-        Everything else is the same as in get_camera_images, link_scales included.
-
-        Cameras with a timing (set_camera_timing) render the current state too, unless apply_camera_timing is set:
-        then they render their newest frame that has arrived, the one get_camera_images returns."""
+        Everything else is the same as in get_camera_images, link_scales and use_delayed included."""
         if self._render_backend != "warp":
             raise NotImplementedError(f"get_original_visuals_camera_images needs the warp render backend, got '{self._render_backend}'")
         rgb_imgs, depth_imgs, times = self._render_rgbd_warp(requestedCameras,
@@ -2910,23 +3060,23 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                                                              vec_mask = self._all_vecs_thcpu,
                                                              out_th_device = self._out_th_device,
                                                              original_visuals = True,
-                                                             camera_timing = apply_camera_timing)
+                                                             use_delayed = use_delayed)
         return Renderings(rgb=rgb_imgs, depth=depth_imgs, times=times)
 
     @override
     def get_camera_view_poses(self, camera_name : str, link_names : Sequence[tuple[str,str]] = (),
-                              apply_camera_timing : bool = True) -> tuple[th.Tensor, th.Tensor]:
+                              use_delayed : bool = False) -> tuple[th.Tensor, th.Tensor]:
         if camera_name not in self._cname2cid:
             raise RuntimeError(f"Unknown camera '{camera_name}', cameras are {list(self._cname2cid.keys())}")
         unknown_links = [ln for ln in link_names if ln not in self._lname2lid]
         if unknown_links:
             raise RuntimeError(f"Unknown links {unknown_links}")
         self._forward_if_needed()
-        self._reset_camera_frames_if_needed()
+        self._reset_delay_frames_if_needed()
         mjx_data = self._sim_state.mjx_data
-        if apply_camera_timing and camera_name in self._camera_frames:
-            mjx_data, _ = MjxAdapter._camera_frame_data_jax(self._camera_frames[camera_name], mjx_data,
-                                                            self._sim_state.sim_substeps)
+        if use_delayed and self._camera_delays.get(camera_name) in self._delay_frames:
+            mjx_data, _ = MjxAdapter._delay_frame_data_jax(self._delay_frames[self._camera_delays[camera_name]], mjx_data,
+                                                           self._sim_state.sim_substeps)
         cam_pose, links_pose = MjxAdapter._camera_view_poses_jax(mjx_data.cam_xpos, mjx_data.cam_xmat,
                                                                  mjx_data.xpos, mjx_data.xmat,
                                                                  self._cname2cid[camera_name],
@@ -2957,7 +3107,8 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                                  out_th_device : th.device | None = None,
                                  out_rgb : list[th.Tensor] | None = None,
                                  out_depth : list[th.Tensor] | None = None,
-                                 use_fixed_shapes : bool = False) -> Renderings:
+                                 use_fixed_shapes : bool = False,
+                                 use_delayed : bool = False) -> Renderings:
         if not rgb and not depth:
             raise AttributeError(f"get_camera_images: at least one of rgb and depth must be requested")
         if self._render_backend != "warp":
@@ -2965,7 +3116,8 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
             # one-call-per-modality fallback is as good as it gets.
             return super().get_camera_images(requestedCameras, rgb=rgb, depth=depth, vec_mask=vec_mask,
                                              out_th_device=out_th_device, out_rgb=out_rgb,
-                                             out_depth=out_depth, use_fixed_shapes=use_fixed_shapes)
+                                             out_depth=out_depth, use_fixed_shapes=use_fixed_shapes,
+                                             use_delayed=use_delayed)
         record_region_start("MjxAdapter.get_camera_images")
         if out_th_device is None:
             out_th_device = self._out_th_device
@@ -2980,7 +3132,8 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
                                                              out_th_device = out_th_device,
                                                              out_rgb = out_rgb,
                                                              out_depth = out_depth,
-                                                             use_fixed_shapes = use_fixed_shapes)
+                                                             use_fixed_shapes = use_fixed_shapes,
+                                                             use_delayed = use_delayed)
         record_region_end("MjxAdapter.get_camera_images")
         return Renderings(rgb=rgb_imgs, depth=depth_imgs, times=times)
 
@@ -3022,18 +3175,20 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
 
 
     @override
-    def getJointsState(self, requestedJoints : Sequence[tuple[str,str]] | th.Tensor | None = None) -> th.Tensor:
-        return self.getExtendedJointsState(requestedJoints)[:,:,:3] # only return pos, vel, cmd_eff, without acc and constr_eff
+    def getJointsState(self, requestedJoints : Sequence[tuple[str,str]] | th.Tensor | None = None, use_delayed : bool = False) -> th.Tensor:
+        return self.getExtendedJointsState(requestedJoints, use_delayed=use_delayed)[:,:,:3] # only return pos, vel, cmd_eff, without acc and constr_eff
 
     
     @override
-    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str,str]] | th.Tensor | None = None) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str,str]] | th.Tensor | None = None, use_delayed : bool = False) -> th.Tensor:
         if requestedJoints is not None and len(requestedJoints) == 0:
             return th.empty(size=(self._vec_size, 0, 5), dtype=th.float32, device=self._out_th_device)
         
         self._forward_if_needed()
         # Convert to torch first (zero-copy via DLPack), then reorder in torch (lower dispatch overhead than JAX)
         full_state = jax2th_copy(self._sim_state.mon_joint_state_pveae, th_device=self._out_th_device)
+        if use_delayed:
+            full_state = self._apply_delays("joints", full_state)
         if requestedJoints is None:
             return full_state
         # KeyError will propagate if joint doesn't exist or isn't monitored
@@ -3477,7 +3632,8 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return [self._monitored_joints[idx] for idx in joint_ids.tolist()]
 
     @override
-    def getLinksState(self, requestedLinks : Sequence[tuple[str,str]] | th.Tensor | None = None, use_com_pose : bool = False, reference_frame : str = "world") -> th.Tensor:
+    def getLinksState(self, requestedLinks : Sequence[tuple[str,str]] | th.Tensor | None = None, use_com_pose : bool = False, reference_frame : str = "world",
+                      use_delayed : bool = False) -> th.Tensor:
         self._require_world_frame(reference_frame)
         if use_com_pose:
             raise ValueError(f"getLinksState: use_com_pose=True is not supported.")
@@ -3491,6 +3647,8 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         record_time("getLinksState: got full state")
         # JAX stores [bodies|sites]; permute back to user-specified order
         full_state = full_state[:, self._mon_link_jax_to_user, :]
+        if use_delayed:
+            full_state = self._apply_delays("links", full_state)
         if requestedLinks is None:
             return full_state
         # Duck type: if element is tuple it's a name, otherwise assume lid
@@ -3573,7 +3731,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         self._mj_model = copy.deepcopy(self._original_mj_model)
         self._sim_state = self._reset_monitored_data_and_stats(self._sim_state, self._sim_conf)
         self._mark_forward_needed() # the restored data has not been forwarded in this configuration
-        self.reset_camera_frames()
+        self.reset_delays()
         # self._recompute_mjxmodel_inaxes(self._sim_state.mjx_model)
         
 

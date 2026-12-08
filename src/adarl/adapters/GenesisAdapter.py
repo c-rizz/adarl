@@ -6,7 +6,7 @@ import numpy as np
 import torch as th
 
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Sequence, Mapping
 from typing_extensions import override
 
 import genesis as gs
@@ -647,15 +647,17 @@ class GenesisAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return list(self._cameras.keys())
 
     @override
-    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]]):
-        super().set_monitored_joints(jointsToObserve)
+    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]],
+                                   delays : Mapping[tuple[str, str], str | None] | None = None):
+        super().set_monitored_joints(jointsToObserve, delays=delays)
         if self._scene is not None:
             self._monitored_jids = self._to_joint_ids(self._monitored_joints)
             self._reset_step_stats()
 
     @override
-    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]]):
-        super().set_monitored_links(linksToObserve)
+    def set_monitored_links(self, linksToObserve: Sequence[tuple[str, str]],
+                                  delays : Mapping[tuple[str, str], str | None] | None = None):
+        super().set_monitored_links(linksToObserve, delays=delays)
         if self._scene is not None:
             cam = [ln for ln in self._monitored_links if tuple(ln) in self._camlink_name2id]
             if cam:
@@ -671,7 +673,8 @@ class GenesisAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return t.to(device=self._out_th_device, dtype=self._out_th_float_dtype)
 
     @override
-    def getJointsState(self, requestedJoints=None) -> th.Tensor:
+    def getJointsState(self, requestedJoints=None, use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         ids = self._monitored_jids if requestedJoints is None else self._to_joint_ids(requestedJoints)
         if ids.shape[0] == 0:
             return th.empty((self._vec_size, 0, 3), device=self._out_th_device, dtype=self._out_th_float_dtype)
@@ -682,7 +685,8 @@ class GenesisAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return self._out(th.stack([pos, vel, eff], dim=2))
 
     @override
-    def getExtendedJointsState(self, requestedJoints=None) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints=None, use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         ids = self._monitored_jids if requestedJoints is None else self._to_joint_ids(requestedJoints)
         if ids.shape[0] == 0:
             return th.empty((self._vec_size, 0, 5), device=self._out_th_device, dtype=self._out_th_float_dtype)
@@ -730,7 +734,9 @@ class GenesisAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         return out
 
     @override
-    def getLinksState(self, requestedLinks=None, use_com_pose: bool = False, reference_frame: str = "world") -> th.Tensor:
+    def getLinksState(self, requestedLinks=None, use_com_pose: bool = False, reference_frame: str = "world",
+                      use_delayed : bool = False) -> th.Tensor:
+        self._require_no_use_delayed(use_delayed)
         self._require_world_frame(reference_frame)
         ids = self._monitored_lids if requestedLinks is None else self._to_link_ids(requestedLinks)
         return self._links_state_from_ids(ids, use_com_pose)

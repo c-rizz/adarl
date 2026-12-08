@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-from typing import List, Tuple, Dict, Any, Optional, Sequence, overload
+from typing import List, Tuple, Dict, Any, Optional, Sequence, Mapping, overload
 import adarl.utils.dbg.dbg_checks
 from typing_extensions import override
 
@@ -307,7 +307,9 @@ class PyBulletAdapter(BaseSimulationAdapter, BaseJointEffortAdapter, BaseJointPo
         self._simTime = 0
 
 
-    def set_monitored_joints(self, jointsToObserve: Sequence[Tuple[str,str]]):
+    def set_monitored_joints(self, jointsToObserve: Sequence[Tuple[str,str]],
+                                   delays : Mapping[Tuple[str,str], str | None] | None = None):
+        self._require_no_delays(delays)
         self._default_joint_state_requests = self._build_joint_state_requests(jointsToObserve)
         req_joint_names = []
         for body_id, joint_ids in self._default_joint_state_requests.items():

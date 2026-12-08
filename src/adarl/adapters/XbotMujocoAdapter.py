@@ -578,9 +578,10 @@ class XbotMujocoAdapter(BaseVecSimulationAdapter, BaseVecJointImpedanceAdapter):
     # ------------------------------------------------------------------------------------------------------------
 
     @override
-    def getJointsState(self, requestedJoints : Sequence[tuple[str, str]] | None = None) -> th.Tensor:
+    def getJointsState(self, requestedJoints : Sequence[tuple[str, str]] | None = None, use_delayed : bool = False) -> th.Tensor:
         """Position, velocity and effort of the joints as the bridge sends them to xbot2: the velocity with the
         bridge's feedback noise, the effort being the actuator force (MuJoCo's qfrc_actuator)."""
+        self._require_no_use_delayed(use_delayed)
         self._ensure_built()
         if requestedJoints is None:
             requestedJoints = self._monitored_joints
@@ -594,7 +595,7 @@ class XbotMujocoAdapter(BaseVecSimulationAdapter, BaseVecJointImpedanceAdapter):
         return th.as_tensor(pve, device=self._out_th_device)
 
     @override
-    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str, str]] | None = None) -> th.Tensor:
+    def getExtendedJointsState(self, requestedJoints : Sequence[tuple[str, str]] | None = None, use_delayed : bool = False) -> th.Tensor:
         raise NotImplementedError("XbotMujocoAdapter does not implement getExtendedJointsState")
 
     @override
@@ -622,10 +623,11 @@ class XbotMujocoAdapter(BaseVecSimulationAdapter, BaseVecJointImpedanceAdapter):
 
     @override
     def getLinksState(self, requestedLinks : Sequence[tuple[str, str]] | None = None, use_com_pose : bool = False,
-                      reference_frame : str = "world") -> th.Tensor:
+                      reference_frame : str = "world", use_delayed : bool = False) -> th.Tensor:
         """Pose and velocity of the link frames (or, with use_com_pose, of their centers of mass), in the world of
         sim_world_origin_xyz: position_xyz, orientation_xyzw, linear_velocity_xyz, angular_velocity_xyz."""
         self._require_world_frame(reference_frame)
+        self._require_no_use_delayed(use_delayed)
         self._ensure_built()
         if requestedLinks is None:
             requestedLinks = self._monitored_links
@@ -776,13 +778,15 @@ class XbotMujocoAdapter(BaseVecSimulationAdapter, BaseVecJointImpedanceAdapter):
                                 out_th_device : th.device | None = None,
                                 out_rgb : list[th.Tensor] | None = None,
                                 out_depth : list[th.Tensor] | None = None,
-                                use_fixed_shapes : bool = False) -> Renderings:
+                                use_fixed_shapes : bool = False,
+                                use_delayed : bool = False) -> Renderings:
         """The current images of the cameras, rendered as xbot2_mujoco renders its RGB-D cameras (at their resolution,
         with the geom groups of their <rgbd> element), with the depth as camzmq delivers it: planar depth in meters,
         INVALID_DEPTH where xbot2_mujoco finds that nothing is hit. As there, where nothing is hit the depth is
         usually close to the far plane instead: the depth buffer is quantized there, and the check misses it."""
         if not rgb and not depth:
             raise AttributeError("get_camera_images: at least one of rgb and depth must be requested")
+        self._require_no_use_delayed(use_delayed)
         self._ensure_built()
         device = out_th_device if out_th_device is not None else self._out_th_device
         rendered = np.zeros((self._vec_size,), dtype=bool)

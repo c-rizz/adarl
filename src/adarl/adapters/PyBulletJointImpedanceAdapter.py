@@ -63,8 +63,9 @@ class PyBulletJointImpedanceAdapter(PyBulletAdapter, BaseJointImpedanceAdapter):
 
 
     @override
-    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]]):
-        ret = super().set_monitored_joints(jointsToObserve)
+    def set_monitored_joints(self, jointsToObserve: Sequence[tuple[str, str]],
+                                   delays : Mapping[tuple[str, str], str | None] | None = None):
+        ret = super().set_monitored_joints(jointsToObserve, delays=delays)
         self._monitored_to_controlled_idxs = th.as_tensor([self._monitored_joints.index(jn) for jn in self._jimpedance_controlled_joints], dtype = th.long, device = self._th_device)
         return ret
 
