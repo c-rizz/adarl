@@ -197,7 +197,9 @@ class MjxActuatedAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
                         default_actuator_kv : float = 10.0,
                         default_max_actuator_force : float = 100.0,
                         max_actuator_forces : dict[tuple[str,str],float] = {},
-                        mjx_impl : Literal["jax","warp"] = "jax"):
+                        mjx_impl : Literal["jax","warp"] = "jax",
+                        render_backend : Literal["cpu", "warp"] = "cpu",
+                        render_shadows : bool = False):
         super().__init__(vec_size=vec_size,
                         enable_rendering = enable_rendering,
                         jax_device = jax_device,
@@ -222,7 +224,9 @@ class MjxActuatedAdapter(MjxAdapter, BaseVecJointImpedanceAdapter):
                         opt_preset=opt_preset,
                         opt_override=opt_override,
                         disable_builtin_actuators=False,
-                        mjx_impl = mjx_impl)
+                        mjx_impl = mjx_impl,
+                        render_backend = render_backend,
+                        render_shadows = render_shadows)
         self._default_actuator_kp = default_actuator_kp
         self._default_actuator_kv = default_actuator_kv
         self._default_max_actuator_force = default_max_actuator_force
