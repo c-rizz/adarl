@@ -475,7 +475,8 @@ def runFunction_wrapper(seed,
                         launch_file_path,
                         debug_level,
                         use_wandb,
-                        saved_pkgs_folder):
+                        saved_pkgs_folder,
+                        shutdown_session_at_end : bool = False):
     try:
         seedFolder = folderName+f"/seed_{seed}"
         experiment_name = os.path.basename(launch_file_path)
@@ -504,7 +505,16 @@ def runFunction_wrapper(seed,
         return runFunction(seed=seed, folderName=seedFolder, resumeModelFile=resumeModelFile, run_id=run_id, args = run_args)
     except Exception as e:
         ggLog.error(f"Run failed with exception: {exc_to_str(e)}")
+        if shutdown_session_at_end:
+            default_session.set_run_status("crashed")
         return -1
+    finally:
+        if shutdown_session_at_end:
+            # In a pool worker the run's session, and the processes it started (e.g. the experience
+            # collector), live in this process, while launchRun's final shutdown runs in the parent.
+            # Without this the worker, on exit, waits forever for any child left alive and the next
+            # run never starts.
+            default_session.shutdown()
 
 def runFunction_wrapper_arg_kwargs(args, kwargs):
     return runFunction_wrapper(*args,**kwargs)
@@ -703,6 +713,8 @@ def launchRun(runFunction,
         from adarl.utils.sigint_handler import setupSigintHandler, launch_halt_waiter
         setupSigintHandler()
         launch_halt_waiter()
+        # Each run shuts its own session down in its worker (see runFunction_wrapper)
+        argss = [{**a, "shutdown_session_at_end" : True} for a in argss]
         with NestablePool(num_processes, maxtasksperchild=1) as p:
             # run_results = p.starmap(runFunction_wrapper, argss)
             # run_results = p.starmap(lambda f,kwargs: f(**kwargs), [([],kwargs) for kwargs in argss])
