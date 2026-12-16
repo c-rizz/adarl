@@ -62,6 +62,7 @@ idna==3.18
 igor==0.3
 imageio==2.37.3
 importlib-resources==7.1.0
+iniconfig==2.3.0
 ipython==9.15.0
 ipython-pygments-lexers==1.1.1
 itsdangerous==2.2.0
@@ -145,6 +146,7 @@ pin==3.7.0
 pip-chill==1.0.5
 platformdirs==4.10.0
 playground==0.2.0
+pluggy==1.6.0
 pre-commit==4.5.1
 progress==1.6.1
 prometheus-client==0.25.0
@@ -156,6 +158,7 @@ pure-eval==0.2.3
 py-cpuinfo==9.0.0
 pydantic==2.13.4
 pydantic-core==2.46.4
+pydlpack==0.2.1
 pygame==2.6.1
 pygments==2.20.0
 pyopengl==3.1.10
@@ -163,6 +166,7 @@ pyparsing==3.3.2
 pyqt5==5.15.11
 pyqt5-qt5==5.15.19
 pyqt5-sip==12.18.0
+pytest==9.1.1
 python-dateutil==2.9.0.post0
 python-discovery==1.1.3
 pytinyrenderer==0.0.14
@@ -216,7 +220,7 @@ virtualenv==21.2.0
 wandb==0.28.0
 warp-lang==1.18.0
 wcwidth==0.8.2
-websockets==16.0
+websockets==17.4
 werkzeug==3.1.8
 xacro @ git+https://github.com/c-rizz/xacro_standalone@4ec1618a7bc42b2e3d5df0db77a577765a6f0519
 xmltodict==1.0.4
