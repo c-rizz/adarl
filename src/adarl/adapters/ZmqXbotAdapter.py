@@ -69,7 +69,8 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
                         simpleposes_url : str | None = None,
                         simpleposes_link_names : dict[str, str] | None = None,
                         max_pose_age_sec : float = 0.25,
-                        max_state_age_sec : float = 0.1):
+                        max_state_age_sec : float = 0.1,
+                        send_commands : bool = True):
         """
         Parameters
         ----------
@@ -94,6 +95,9 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
             getLinksPose() raises if the latest link poses arrived longer ago than this.
         max_state_age_sec : float
             get_state() raises if the latest state is older than this.
+        send_commands : bool
+            With False nothing that acts on the robot is sent to XBot2: no joint commands and no reference filter
+            changes, and moveToJointPoseSync() returns without moving. The state is still received.
         """
         if walltime_factor != 1.0:
             raise ValueError(f"ZmqXbotAdapter follows the XBot2 server's clock, walltime_factor must be 1, got {walltime_factor}")
@@ -109,6 +113,9 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         self._sense_always = True
         self._sense_needed = True
         self._max_state_age_sec = max_state_age_sec
+        self._send_commands = send_commands
+        if not self._send_commands:
+            ggLog.warn("ZmqXbotAdapter: COMMANDS DISABLED, nothing will be sent to the robot")
         # self._joint_cmd_fallback_by_jid = {}
         # self._fallback_cmd_stiffness = fallback_cmd_stiffness
         # self._fallback_cmd_damping = fallback_cmd_damping
@@ -423,9 +430,11 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         #     ggLog.warn(f"Used fallback because only had commands for joints_ids:\n {list(commanded_joint_impedances_by_jid.keys())}")
         #     ggLog.warn(f"Which correspond to joint names:\n {[jn for jn,ji in joint_impedances_pvesd_dict.items()]}")
         # ggLog.info(f"Sending commanded joint impedances:\n {commanded_pvesd}")
-        self._xbot_zmq_client.send_command(JointsCommand(joint_names = commanded_joint_names,
-                                                        pvesd = commanded_pvesd,
-                                                        ctrl_mode = np.full(shape=(len(commanded_joint_names),1), fill_value=63, dtype=np.uint32)))
+        command = JointsCommand(joint_names = commanded_joint_names,
+                                pvesd = commanded_pvesd,
+                                ctrl_mode = np.full(shape=(len(commanded_joint_names),1), fill_value=63, dtype=np.uint32))
+        if self._send_commands:
+            self._xbot_zmq_client.send_command(command)
 
         self._last_sent_pvesd = np.stack([prefs,vrefs,erefs,pgains,vgains], axis = 1)
         # ggLog.info(f"Sent robot_interface command")
@@ -570,6 +579,9 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
                                     joint_velocity_scaling : dict[Tuple[str,str],float] = {}) -> None:
         # ggLog.info(f"moveToJointPoseSync called with jointPositions={jointPositions}, velocity_scaling={velocity_scaling}, acceleration_scaling={acceleration_scaling}, joint_position_tolerance={joint_position_tolerance}, max_time_s={max_time_s}, joint_velocity_termination_threshold={joint_velocity_termination_threshold}, joint_velocity_scaling={joint_velocity_scaling}")
         self.clear_commands()
+        if not self._send_commands:
+            ggLog.warn("ZmqXbotAdapter: commands disabled, not moving to the requested joint pose")
+            return
         if velocity_scaling is None:
             velocity_scaling = 1.0
         if acceleration_scaling is None:
@@ -751,5 +763,7 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
 
     @override
     def set_reference_filter(self, reference_filter_cutoff_frequency : th.Tensor):
+        if not self._send_commands:
+            return
         self._xbot_zmq_client.set_filter_frequency_hz(reference_filter_cutoff_frequency.item(),
                                                       enabled=reference_filter_cutoff_frequency.item()>0.0 and self._enable_filters)
