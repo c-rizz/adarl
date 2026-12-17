@@ -9,8 +9,8 @@ if "--xla_gpu_triton_gemm_any" not in os.environ.get("XLA_FLAGS", ""):
     os.environ["XLA_FLAGS"] = (os.environ.get("XLA_FLAGS", "") + " --xla_gpu_triton_gemm_any=true").strip()
 
 from adarl.adapters.mujoco_utils import (add_arrow_to_renderer, aggregate_models, apply_opt_preset, compute_collision_masks, 
-                                         get_renderdata_into, log_largest_dataclass_fields,
                                          model_element_separator, print_mj_model, apply_dof_overrides)
+from adarl.adapters.mjx_utils import get_renderdata_into, jax_Device, log_largest_dataclass_fields
 from adarl.adapters.BaseVecAdapter import JointProperties, JointType, Renderings
 from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter, _is_self_collision_pair
 from adarl.adapters.BaseVecJointEffortAdapter import BaseVecJointEffortAdapter
@@ -145,7 +145,7 @@ def _patch_mjx_warp_tileset_pytree_metadata():
 _patch_mjx_warp_tileset_pytree_metadata()
 
 if Version(jax.__version__) < Version("0.8.0"):
-    def th2jax(tensor : th.Tensor, jax_device : mjutils.jax_Device):
+    def th2jax(tensor : th.Tensor, jax_device : jax_Device):
         # apparently there are issues with non-contiguous tensors, should be fixed in 0.8.0 (https://github.com/jax-ml/jax/issues/7657)
         # and with CPU tensors, should be fixed since Jan 2025 (https://github.com/jax-ml/jax/issues/25066#issuecomment-2494697463)
         return jnp.from_dlpack(tensor.contiguous().cuda(non_blocking=False)).to_device(jax_device)
@@ -153,7 +153,7 @@ if Version(jax.__version__) < Version("0.8.0"):
     def jax2th(array : jnp.ndarray, th_device : th.device):
         return thdlpack.from_dlpack(array.to_device(jax_Devices("gpu")[0])).to(th_device, non_blocking=th_device.type=="cuda")
 else:
-    def th2jax(tensor : th.Tensor, jax_device : mjutils.jax_Device):
+    def th2jax(tensor : th.Tensor, jax_device : jax_Device):
         return jnp.from_dlpack(tensor.contiguous()).to_device(jax_device)
                                                     
     def jax2th(array : jnp.ndarray, th_device : th.device):
@@ -481,7 +481,7 @@ from mujoco.mjx._src.io import types, _resolve_impl_and_device, _put_data_jax, _
 def _put_data_warp(
     m: mjutils._MjModel,
     d: mjutils.MjData,
-    device: Optional[mjutils.jax_Device] = None,
+    device: Optional[jax_Device] = None,
     naconmax: Optional[int] = None,
     naccdmax: Optional[int] = None,
     njmax: Optional[int] = None,
@@ -524,7 +524,7 @@ def _put_data_warp(
 def put_data(
     m: mjutils._MjModel,
     d: mjutils.MjData,
-    device: Optional[mjutils.jax_Device] = None,
+    device: Optional[jax_Device] = None,
     impl: Optional[Union[str, types.Impl]] = None,
     naconmax: Optional[int] = None,
     naccdmax: Optional[int] = None,
@@ -1240,7 +1240,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
 
     def __init__(self, vec_size : int,
                         enable_rendering : bool,
-                        jax_device : mjutils.jax_Device,
+                        jax_device : jax_Device,
                         output_th_device : th.device,
                         sim_step_dt : float = 2/1024,
                         step_length_sec : float = 10/1024,
@@ -1282,7 +1282,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
             _description_
         enable_rendering : bool
             _description_
-        jax_device : mjutils.jax_Device
+        jax_device : jax_Device
             _description_
         output_th_device : th.device
             _description_
