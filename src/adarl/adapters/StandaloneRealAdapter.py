@@ -75,7 +75,6 @@ class StandaloneRealAdapter(BaseAdapter):
         #TODO: it may make sense to keep track of the time spend in the rest of the processing
         tn = self.getEnvTimeFromStartup()
         sleepDuration = self._stepLength_sec - (tn - self._last_step_end_env_time)
-        ggLog.info(f"{__class__.__name__} will sleep of {sleepDuration} = {self._stepLength_sec} - ({tn - self._last_step_end_env_time})")
         if sleepDuration <= 0:
             ggLog.warn("Too much time passed since last step call. Cannot respect step frequency, required sleepDuration = "+str(sleepDuration))
         self.run(max(sleepDuration,0))

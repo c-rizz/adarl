@@ -126,7 +126,12 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         self._is_safety_triggered = False
         self._position_command_stiffness = position_commands_stiffness
         self._position_command_damping = position_commands_damping
-        self._next_commanded_joint_impedances_by_name : dict[tuple[str,str], th.Tensor]= {}
+        # The joint impedance commands set for the next step: their (pos, vel, eff, stiffness, damping) by XBot2 joint
+        # id, whether each joint has one, and the joints that have one, in the order they were first set. Sized by
+        # startup(), with the joints XBot2 has.
+        self._next_cmd_pvesd = np.zeros(shape=(0, 5), dtype=np.float64)
+        self._next_cmd_set = np.zeros(shape=(0,), dtype=bool)
+        self._next_cmd_jids : list[int] = []
         self._next_commanded_joint_positions : Dict[Tuple[str,str],Tuple[float,float,float]] = {}
         # joint trajectories are ndarrays listing waypoints of format (time, position, velocuty, acceleration)
         self._commanded_joint_trajs_tpva : Dict[Tuple[str,str],np.ndarray]= {}
@@ -198,6 +203,11 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         self._joints_num = len(detected_joint_names)
         self._xbotjname_to_jid = {jname : jid for jid, jname in enumerate(detected_joint_names)}
         self._jid_to_xbotjname = {jid : jname for jname, jid in self._xbotjname_to_jid.items()}
+        self._next_cmd_pvesd = np.zeros(shape=(self._joints_num, 5), dtype=np.float64)
+        self._next_cmd_set = np.zeros(shape=(self._joints_num,), dtype=bool)
+        self._next_cmd_jids = []
+        # The position reference each locked continuous joint is held at, by XBot2 joint id (NaN for the other joints)
+        self._locked_pos_ref_by_jid = np.full(shape=(self._joints_num,), fill_value=np.nan, dtype=np.float64)
         ggLog.info(f"ZmqXBotAdapter: found {self._joints_num} joints: {list(self._xbotjname_to_jid.keys())}")
         # self._robot_urdf = self._xbot_zmq_client.get_urdf()
         # self._robot_urdf = _fix_urdf_package_paths(self._robot_urdf)
@@ -210,7 +220,7 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         if self._lock_continuous_joints:
             self._setup_continuous_joint_locks()
 
-        self._jimpedance_controlled_joints_jids = np.array([self._xbotjname_to_jid[jn] for model_name,jn in self._jimpedance_controlled_joints])
+        self._update_controlled_joints_jids()
         if self._camzmq_url is not None and self._cameras is None:
             # The frames' source capture times are in the server's clock (simulation time on a simulated robot)
             self._cameras = CamZmqCameras(self._camzmq_url, out_th_device=self._torch_device,
@@ -254,6 +264,7 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
             return
         refs_pvesd = np.asarray(self._xbot_zmq_client.get_joints_state(continuous_jnames).pvesd_refs()).reshape(-1, 5)
         self._locked_continuous_joint_positions = {jn: float(refs_pvesd[i, 0]) for i, jn in enumerate(continuous_jnames)}
+        self._locked_pos_ref_by_jid[[self._xbotjname_to_jid[jn] for jn in continuous_jnames]] = refs_pvesd[:, 0]
         ggLog.info(f"ZmqXBotAdapter: locking continuous joints to their startup position references: "
                    f"{self._locked_continuous_joint_positions}")
 
@@ -274,6 +285,16 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
     @override
     def set_impedance_controlled_joints(self, joint_names : Sequence[Tuple[str,str]]):
         self._jimpedance_controlled_joints = list(joint_names)
+        if self._started:
+            self._update_controlled_joints_jids()
+
+    def _update_controlled_joints_jids(self):
+        """Look up the XBot2 joint ids of the impedance-controlled joints, the rows of the command tensors"""
+        for model_name, jname in self._jimpedance_controlled_joints:
+            if model_name != self._model_name:
+                raise RuntimeError(f"Impedance-controlled joint of a model different from the controlled one ('{model_name, jname}', but have '{self._model_name}')")
+        self._jimpedance_controlled_joints_jids = np.array([self._xbotjname_to_jid[jn] for _, jn in self._jimpedance_controlled_joints],
+                                                           dtype=np.int64)
 
     @override
     def get_impedance_controlled_joints(self) -> list[tuple[str,str]]:
@@ -355,89 +376,55 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
         if delay_sec!=0.0:
             raise NotImplementedError("Impedance command delay is not supported")
 
-        if isinstance(joint_impedances_pvesd, th.Tensor):
-            joint_impedances_pvesd_dict = dict(zip(self._jimpedance_controlled_joints, joint_impedances_pvesd))
-        elif isinstance(joint_impedances_pvesd, Mapping):
-            joint_impedances_pvesd_dict = joint_impedances_pvesd
-
         if self.is_safety_triggered():
             ggLog.warn(f"Commanding impedance, but safety is triggered")
 
-        for full_jname, jcmd in joint_impedances_pvesd_dict.items():
-            model_name, jname = full_jname
+        jids, pvesd = self._jids_and_pvesd(joint_impedances_pvesd)
+        new_jids = jids[~self._next_cmd_set[jids]]
+        if len(new_jids) > 0:
+            self._next_cmd_jids.extend(new_jids.tolist())
+            self._next_cmd_set[new_jids] = True
+        self._next_cmd_pvesd[jids] = pvesd
+
+    def _jids_and_pvesd(self, joint_impedances_pvesd : Mapping[Tuple[str,str],Tuple[float,float,float,float,float]] | th.Tensor) -> Tuple[np.ndarray, np.ndarray]:
+        """The XBot2 joint ids and the (joints, 5) pvesd array of joint impedance commands given as a tensor, with a row per
+        impedance-controlled joint, or as a mapping from joint names"""
+        if isinstance(joint_impedances_pvesd, th.Tensor):
+            return self._jimpedance_controlled_joints_jids, joint_impedances_pvesd.detach().cpu().numpy()
+        jids = np.empty(shape=(len(joint_impedances_pvesd),), dtype=np.int64)
+        for i, (model_name, jname) in enumerate(joint_impedances_pvesd.keys()):
             if model_name != self._model_name:
                 raise RuntimeError(f"Commanded joint impedance for model different from the controlled one (asked '{model_name, jname}', but have '{self._model_name}')")
-            self._next_commanded_joint_impedances_by_name[full_jname] = th.as_tensor(jcmd)
+            jids[i] = self._xbotjname_to_jid[jname]
+        pvesd = np.array([jcmd.detach().cpu().numpy() if isinstance(jcmd, th.Tensor) else jcmd
+                          for jcmd in joint_impedances_pvesd.values()], dtype=np.float64).reshape(-1, 5)
+        return jids, pvesd
 
     def _apply_commanded_joint_impedances(self):
-        self.apply_joint_impedances(self._next_commanded_joint_impedances_by_name)
-
-    def _lock_continuous_joint_references(self, joint_impedances_pvesd_dict : Mapping[Tuple[str,str], th.Tensor]) -> Dict[Tuple[str,str], th.Tensor]:
-        """Force the position reference of locked continuous joints to their startup
-        value, keeping it constant regardless of the commanded position reference.
-
-        The velocity reference is left untouched, so explicitly commanded velocity
-        references are still forwarded. Returns a new dict; the input commands are
-        left untouched."""
-        locked_dict : Dict[Tuple[str,str], th.Tensor] = {}
-        for full_jname, jcmd in joint_impedances_pvesd_dict.items():
-            if self._is_locked_continuous_joint(full_jname):
-                jcmd = th.as_tensor(jcmd).clone()
-                jcmd[0] = self._locked_continuous_joint_positions[full_jname[1]] # position reference held constant
-            locked_dict[full_jname] = jcmd
-        return locked_dict
+        if len(self._next_cmd_jids) > 0:
+            jids = np.array(self._next_cmd_jids, dtype=np.int64)
+            self._send_joint_impedances(jids, self._next_cmd_pvesd[jids])
 
     @override
     def apply_joint_impedances(self, joint_impedances_pvesd : Dict[Tuple[str,str], th.Tensor] | th.Tensor):
-        # ggLog.info(f"applying joint impedances {joint_impedances_pvesd}")
-        if len (joint_impedances_pvesd)==0:
-            return
+        jids, pvesd = self._jids_and_pvesd(joint_impedances_pvesd)
+        if len(jids) > 0:
+            self._send_joint_impedances(jids, pvesd)
 
-        if isinstance(joint_impedances_pvesd, th.Tensor):
-            joint_impedances_pvesd_dict = dict(zip(self._jimpedance_controlled_joints, joint_impedances_pvesd))
-        elif isinstance(joint_impedances_pvesd, Mapping):
-            joint_impedances_pvesd_dict = joint_impedances_pvesd
-
-        # Opt-in: clamp the position reference of continuous joints to their startup value
+    def _send_joint_impedances(self, jids : np.ndarray, pvesd : np.ndarray):
+        """Send the (joints, 5) pvesd joint impedance commands of the XBot2 joint ids jids. With continuous joint locking,
+        the position reference of the locked joints is held at its startup value, their velocity reference is still
+        forwarded."""
+        pvesd = np.array(pvesd, dtype=np.float64) # a copy: the command must not change with the caller's arrays
         if self._lock_continuous_joints and len(self._locked_continuous_joint_positions) > 0:
-            joint_impedances_pvesd_dict = self._lock_continuous_joint_references(joint_impedances_pvesd_dict)
-
-        commanded_joint_impedances_by_jid : dict[int,np.ndarray] = {}
-        for full_jname, jcmd in joint_impedances_pvesd_dict.items():
-            model_name, jname = full_jname
-            if model_name != self._model_name:
-                raise RuntimeError(f"Commanded joint impedance for model different from the controleld one (asked '{model_name, jname}', but have '{self._model_name}')")
-            jid = self._xbotjname_to_jid[jname]
-            commanded_joint_impedances_by_jid[jid] = jcmd.numpy()
-
-        prefs, vrefs, erefs, pgains, vgains = (np.zeros(shape=(self._joints_num,), dtype=np.float64)
-                                               for _ in range(5))
-
-        commanded_joint_names = [self._jid_to_xbotjname[jid] for jid in commanded_joint_impedances_by_jid.keys()]
-        commanded_pvesd = np.stack([np.array(pvesd) for pvesd in commanded_joint_impedances_by_jid.values()], axis = 0)
-        # curr_pos = self._xbot_zmq_client.getJointPosition()
-        # used_fallback = False
-        # for jid in range(self._joints_num):
-        #     cmd = commanded_joint_impedances_by_jid.get(jid,None)
-        #     if cmd is None and self._allow_fallback:
-        #         used_fallback = True
-        #         ggLog.warn(f"Missing command for joint {self._jid_to_xbotjname[jid]} ({jid}), using fallback.")
-        #         raise RuntimeError("Missing command for joint {self._jid_to_xbotjname[jid]} ({jid})")
-        #         # keeps current position
-        #         cmd = (curr_pos[jid], 0, 0, self._fallback_cmd_stiffness, self._fallback_cmd_damping)
-        #     prefs[jid], vrefs[jid], erefs[jid], pgains[jid], vgains[jid] = cmd
-        # if used_fallback:
-        #     ggLog.warn(f"Used fallback because only had commands for joints_ids:\n {list(commanded_joint_impedances_by_jid.keys())}")
-        #     ggLog.warn(f"Which correspond to joint names:\n {[jn for jn,ji in joint_impedances_pvesd_dict.items()]}")
-        # ggLog.info(f"Sending commanded joint impedances:\n {commanded_pvesd}")
-        command = JointsCommand(joint_names = commanded_joint_names,
-                                pvesd = commanded_pvesd,
-                                ctrl_mode = np.full(shape=(len(commanded_joint_names),1), fill_value=63, dtype=np.uint32))
+            locked_pos_refs = self._locked_pos_ref_by_jid[jids]
+            locked = ~np.isnan(locked_pos_refs)
+            pvesd[locked, 0] = locked_pos_refs[locked]
+        command = JointsCommand(joint_names = [self._jid_to_xbotjname[jid] for jid in jids.tolist()],
+                                pvesd = pvesd,
+                                ctrl_mode = np.full(shape=(len(jids),1), fill_value=63, dtype=np.uint32))
         if self._send_commands:
             self._xbot_zmq_client.send_command(command)
-
-        self._last_sent_pvesd = np.stack([prefs,vrefs,erefs,pgains,vgains], axis = 1)
-        # ggLog.info(f"Sent robot_interface command")
 
 
     def _apply_commanded_joint_trajectories(self):
@@ -484,7 +471,8 @@ class ZmqXbotAdapter(StandaloneRealAdapter, BaseJointImpedanceAdapter, BaseJoint
             self.setJointsImpedanceCommand(jimp_pvesd_cmds)
 
     def clear_commands(self):
-        self._next_commanded_joint_impedances_by_name = {}
+        self._next_cmd_set[:] = False
+        self._next_cmd_jids = []
         self._next_commanded_joint_positions = {}
         self._commanded_joint_trajs_tpva = {}
 
