@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import math
 import numpy.typing as npt
 import copy
+import re
 from adarl.utils.base_utils import record_time, record_region_start, record_region_end, DelayStats
 
 
@@ -40,6 +41,40 @@ def _build_full_mask(dims_masks : Sequence[th.Tensor]):
     return m
     
 FieldName = Union[str, int, Tuple[str,str]]
+
+def observation_columns(observation_space : spaces.gym_spaces.Dict, substate : str, field : FieldName | None = None) -> dict[str, list[int]]:
+    """Finds the columns a substate takes in the concatenated observations of a DictStateHelper, from the labels it gives
+    them. It only needs the observation space, so it also works where the state helper is not available, e.g. on the
+    observations sampled from a replay buffer.
+
+    Parameters
+    ----------
+    observation_space : spaces.gym_spaces.Dict
+        The single (not vectorized) observation space.
+    substate : str
+        Name of the substate, as given to DictStateHelper.
+    field : FieldName | None
+        Only the columns of this field. None gives those of all the substate's fields.
+
+    Returns
+    -------
+    dict[str, list[int]]
+        For each observation that has the substate, its columns in increasing order: all the history steps and subfields.
+        Empty if no observation has it. Substates that are observed without being concatenated are not found.
+    """
+    prefix = re.escape(f"{substate}.[")
+    if field is not None:
+        prefix += r"\d+," + re.escape(f"{field.name if isinstance(field, Enum) else field},") # [history step,field,subfield]
+    pattern = re.compile(prefix)
+    columns : dict[str, list[int]] = {}
+    for name, space in observation_space.spaces.items():
+        labels = getattr(space, "labels", None)
+        if labels is None or len(space.shape) != 1:
+            continue # e.g. the images
+        found = [i for i, label in enumerate(labels) if pattern.match(str(label))]
+        if len(found) > 0:
+            columns[name] = found
+    return columns
 
 class StateHelper(ABC):
     @abstractmethod
