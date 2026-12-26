@@ -177,6 +177,8 @@ class Session():
             time.sleep(3)
         import adarl.utils.torch_patcher as torch_patcher
         torch_patcher.torch_monkey_patch()
+        from adarl.utils.gc_safe_capture import install_gc_safe_torch_capture
+        install_gc_safe_torch_capture()
 
     def _setupLoggingForRun(self,   file : str,
                                     currentframe = None,

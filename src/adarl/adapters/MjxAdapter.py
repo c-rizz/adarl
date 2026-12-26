@@ -16,7 +16,7 @@ from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter, _i
 from adarl.adapters.BaseVecJointEffortAdapter import BaseVecJointEffortAdapter
 from adarl.adapters.BaseSimulationAdapter import ModelSpawnDef
 from adarl.utils.utils import th_quat_rotate, quat_mul_xyzw
-from adarl.utils.warp_capture import install_gc_safe_capture
+from adarl.utils.gc_safe_capture import install_gc_safe_warp_capture
 from adarl.utils.mjx_meta_hash import install_fast_mjx_meta_hash
 from adarl.utils.utils import pkgutil_get_path, exc_to_str, build_pose, to_string_tensor, quat_xyzw_between_vecs_py, DistributionDef
 from typing import Any
@@ -1412,7 +1412,7 @@ class MjxAdapter(BaseVecSimulationAdapter, BaseVecJointEffortAdapter):
         if warp_graph_mode != "WARP" and enable_rendering and tuple(int(v) for v in mujoco.__version__.split(".")[:2]) < (3,17):
             raise ValueError(f"warp_graph_mode='{warp_graph_mode}' renders unlit images before mujoco 3.17, use 'WARP' with rendering")
         if mjx_impl == "warp" or render_backend == "warp":
-            install_gc_safe_capture()
+            install_gc_safe_warp_capture()
         install_fast_mjx_meta_hash()
 
         self._realtime_factor = realtime_factor
