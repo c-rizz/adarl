@@ -699,7 +699,6 @@ def normalize(value : _T, min : _T, max : _T):
 
 
 
-@th.jit.script
 def vector_projection(v1 : th.Tensor, v2 : th.Tensor, eps : float = 1e-8):
     """Project v1 onto the direction of v2
     """
@@ -849,7 +848,6 @@ def quat_mul_xyzw(q1_xyzw : th.Tensor, q2_xyzw : th.Tensor):
     return q
 
 
-@th.jit.script
 def th_quat_conj(q_xyzw : th.Tensor) -> th.Tensor:
     """Gives the inverse rotation of q, usually denoted q^-1 or q'. Note that q*q' = 1
     """
@@ -860,12 +858,10 @@ def th_quat_rotate_py(vector_xyz : th.Tensor, quaternion_xyzw : th.Tensor):
     vector_xyzw = th.cat([vector_xyz, th.zeros_like(vector_xyz[...,0].unsqueeze(-1))], dim=-1)
     return quat_mul_xyzw(quaternion_xyzw, quat_mul_xyzw(vector_xyzw, th_quat_conj(quaternion_xyzw)))[...,0:3]
 
-@th.jit.script
 def th_quat_rotate(vector_xyz : th.Tensor, quaternion_xyzw : th.Tensor) -> th.Tensor:
     return th_quat_rotate_py(vector_xyz=vector_xyz, quaternion_xyzw=quaternion_xyzw)
 
 
-@th.jit.script
 def quat_swing_twist_decomposition_xyzw(quat_xyzw : th.Tensor, axis_xyz : th.Tensor) -> Tuple[th.Tensor, th.Tensor]:
     """Decomposes the quaternion into a rotation around
     the axis (twist), and a rotation perpendicular to
@@ -891,7 +887,6 @@ def quat_swing_twist_decomposition_xyzw(quat_xyzw : th.Tensor, axis_xyz : th.Ten
     swing_xyzw = quat_mul_xyzw(quat_xyzw,th_quat_conj(twist_xyzw))
     return swing_xyzw, twist_xyzw
 
-@th.jit.script
 def quat_angle_xyzw(q_xyzw : th.Tensor) -> th.Tensor:
     """Angle of the angle-axis representation of the quaternion
 
